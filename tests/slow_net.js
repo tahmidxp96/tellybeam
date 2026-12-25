@@ -17,7 +17,7 @@ setInterval(()=>{const now=Date.now(),s=(now-t0)/1000;room=Math.min(N.mbps*125*3
   let d=l.q[0];if(d.length>1400){l.q[0]=d.subarray(1400);d=d.subarray(0,1400)}else l.q.shift();l.n-=d.length;room-=d.length;sent+=d.length;
   setTimeout(()=>{if(!l.a.destroyed)l.a.write(d)},N.lag);if(l.n<24000&&l.b.isPaused())l.b.resume()}},4);
 const out=fs.openSync(log,'w'),app=spawn(APP,['--browser','--no-code','--answer','yes','--test-pattern','--port',''+P,'--seconds',''+(T+15),...(MODE==='auto'?['--mouse-demo']:[]),...(process.env.EXTRA||'').split(' ').filter(Boolean)],{stdio:['ignore',out,out]});
-const chrome=spawn('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',['--headless=new','--user-data-dir='+dir+'/p','--remote-debugging-port='+(P+2),'--no-first-run','--mute-audio','--autoplay-policy=no-user-gesture-required','about:blank'],{stdio:'ignore'});
+const chrome=spawn('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',['--headless=new','--host-rules=MAP *:8080 ~NOTFOUND,MAP *:8090 ~NOTFOUND,MAP *:8888 ~NOTFOUND,MAP *:8000 ~NOTFOUND,MAP *:9090 ~NOTFOUND','--user-data-dir='+dir+'/p','--remote-debugging-port='+(P+2),'--no-first-run','--mute-audio','--autoplay-policy=no-user-gesture-required','about:blank'],{stdio:'ignore'});
 const bye=(x,c=0)=>{app.kill();chrome.kill();if(x)console.log(x);setTimeout(()=>{try{fs.rmSync(dir,{recursive:true,force:true})}catch(e){}process.exit(c)},500)};
 setTimeout(()=>bye('timed out',1),(T+18)*1000);
 const HOOK=`window.H={at:0,play:0,gap:0,gaps:0};(function(){var A=AudioBufferSourceNode.prototype,s=A.start;A.start=function(t){var d=this.buffer.duration;

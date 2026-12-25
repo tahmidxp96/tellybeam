@@ -39,14 +39,16 @@ The Mac and the TV must be on the same network.
 |---|---|
 | **Mirror or extend** | Show a copy of your screen, or use the TV as a wireless second screen and drag windows onto it. |
 | **Sound on the TV** | The Mac's sound plays on the TV, and the Mac can mute itself meanwhile. |
-| **Auto mode** | Quick while you use the mouse or type, then smooth video with matched sound when you sit back. |
+| **Auto mode** | Quick while you use the mouse or type, then smooth video with matched sound when you sit back. If the TV's video player stumbles, quick pictures take over until it works again. |
 | **Sharp text** | In quick mode only the parts of the screen that changed are sent, text first. |
 | **Adjusts to your Wi-Fi** | Picture and sound quality change by themselves as the network does. [More](#quality-that-adjusts-itself) |
 | **Only the TVs you allow** | A new TV needs the code or your click on the Mac. You see who is connected and can cut anyone off. [More](#privacy-and-security) |
 | **Works with the remote** | A menu made for arrows and OK. It also handles remotes that move a mouse pointer. |
-| **Viewing angle** (experimental) | For panels that look washed out from the side: say where you sit, then choose between pictures 1 and 2 on the TV from the Mac. |
+| **Viewing angle** (experimental) | For panels that look washed out from the side: say where you sit, then choose between pictures 1 and 2 on the TV from the Mac. A switch in the window turns it off and on. |
 | **Full Mac menus** | Start, stop and change the picture mode from the top menu, the menu bar icon or the keyboard. |
-| **Finds your Mac again** | If the Mac's address changes, a saved TV page looks for it on your network. |
+| **Keeps the TV awake** | No screensaver while the Mac casts. |
+| **Finds your Mac again** | If the Mac's address or port changes, an open TV page looks for it on your network. |
+| **Developer info** | Live graphs of delay, pictures, network and sound, switched on in the TV menu under Settings. |
 
 ## Quality that adjusts itself
 

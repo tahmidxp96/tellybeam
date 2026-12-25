@@ -152,3 +152,28 @@ The code was switched on once for everybody at the first start of 2.12.
 - The menu has five buttons. Settings is a short first page with three pages behind it (`opts[].p`), Back goes up one step, and up or down closes the main menu for every kind of remote.
 - The version is in the TV menu and under Settings, Help; on the Mac it is at the bottom of the window and in the menu bar icon's menu.
 - `build.sh` stamps the website's style link with a checksum, so a browser never uses an old saved style with a new page.
+
+## Auto survives a stubborn decoder (2.15)
+- An Android TV box refused to start its video decoder for a few seconds at a time, mostly after a new picture size. Every refusal used up one of the four ways of feeding the player, and once they were gone smooth video could never start again and Auto switched itself off.
+- Now a failed start is retried after 1, 2, 4 and 8 s before the next way is tried. In Auto, running out of ways means a rest of 30 s (doubling up to 5 min) and then the first way again. Auto never ends by itself.
+- When the video stops in Auto, the page sends `resume` and the quick pictures take over; the video restarts behind them. New picture sizes and catching up use the same path.
+- `tests/bad_decoder.js` plays both cases.
+
+## Finding a Mac on any port (2.15)
+- Ports are listed once, in `webPorts`: the Mac takes the first free one, and the TV asks for `/who` on all of them, on its own network and on the usual home networks. An address that stays silent is asked once.
+- The same Mac on two ports is two open copies of the app, so the TV lists both. Opening a second copy on the Mac now offers to close the first.
+- `tests/find_mac.js` plays a Mac that moved to another port.
+
+## Keeping the TV awake (2.15)
+- Chrome keeps the screen on only while a `<video>` plays on a visible page (`video_wake_lock.cc`; muted is fine). Quick mode draws on a canvas, so TVs went into their screensaver. The Screen Wake Lock API needs https and is missing on old TVs.
+- `awake()` plays a muted video made from a 16 x 16 canvas (`captureStream`) behind the picture while the Mac casts, and pauses it when the Mac is gone, so the TV can rest then. It uses no video decoder.
+- `tests/awake.js` checks that Chrome really asks macOS to keep the display on in quick mode, and stops asking when the cast ends.
+
+## Developer info (2.15)
+- The panel has four one-minute graphs (delay, pictures, network, sound in reserve) on one canvas, drawn once a second and only while it is on. It is switched in Settings on the TV.
+
+## No black screen between the modes (2.15)
+- A new picture size needs a new decoder, so the page has to start the video again. In 2.14 that emptied the player and the loading logo showed through. It came right after a switch to smooth, as only then the viewers' levels were counted, and again whenever two viewers disagreed.
+- Viewers in auto mode now count all the time, and the size is settled before the video starts. When a restart is needed anyway, the quick pictures are on top first; smooth video alone keeps its last picture (`freeze`).
+- `tests/no_black.js` watches every frame of the page while the size changes, with a second viewer that has a better connection.
+- Test browsers may not reach ports 8080 to 9090, where the person's own cast is, and they are closed when a test crashes.

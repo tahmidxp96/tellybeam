@@ -44,6 +44,7 @@ struct Health {
     /// A report from smooth video, every 10 s.
     mutating func smooth(kbps k: Double, waits w: Int, dropped: Double, now: Date = Date()) {
         seen = now; quick = false
+        if limit == .stalled { limit = .none }      // it plays again
         if k > 0 { kbps = k }
         let new = w >= waits ? w - waits : w
         waits = w
@@ -78,7 +79,7 @@ struct Health {
         else if now.timeIntervalSince(lowered) > 8 { lower(.network, now) }
     }
     mutating func gaveUpOnVideo(now: Date = Date()) { seen = now; quick = true; limit = .stalled }
-    mutating func smallScreen() { level = max(level, Quality.hd720) }
+    mutating func smallScreen(now: Date = Date()) { seen = now; level = max(level, Quality.hd720) }
 
     /// Quick mode: average time for one picture to reach the viewer and be shown, over about 40 pictures.
     mutating func pictures(seconds t: Double, now: Date = Date()) {
@@ -129,9 +130,9 @@ enum Advice {
         switch h.limit {
         case .none: return ""
         case .stalled:
-            return "Smooth video kept stopping in this TV's browser. Close its other tabs or restart the TV, then choose Smooth video in the menu."
+            return "Smooth video could not start on this TV, so it shows Quick mode. Restarting the TV or TV box often helps. Then choose Auto or Smooth video again."
         case .player:
-            return "This TV struggles with full quality, so the picture was lowered. Closing other tabs and apps on the TV can help."
+            return "This TV struggles with full quality, so the picture was lowered. Closing other apps on the TV, not on the Mac, can help."
         case .network:
             if let r, r.signal < -70 { return "The Mac's Wi-Fi signal is weak, so the picture was lowered. Move the Mac closer to the router." }
             if let r, r.slowBand { return "The Mac is on slower 2.4 GHz Wi-Fi, so the picture was lowered. Switch it to the router's 5 GHz network." }

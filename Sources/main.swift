@@ -321,6 +321,7 @@ struct ContentView: View {
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
+            if m.angle.tuned { angle }
             Button { m.cast(.browser) } label: { Text("Start Casting").fontWeight(.semibold).frame(maxWidth: .infinity) }
                 .controlSize(.extraLarge).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
             if !m.devices.isEmpty { DisclosureGroup("Trusted Devices", isExpanded: $m.devicesOpen) { trusted.padding(.top, 8) } }
@@ -472,7 +473,7 @@ struct ContentView: View {
             if !m.guests.isEmpty { guests }
             if m.sound { card { row("Mute this Mac while casting", $m.quietMac) } }
             if on { DisclosureGroup("Connect Another TV", isExpanded: $m.anotherOpen) { address(on).padding(.top, 8) } }
-            if on { DisclosureGroup(isExpanded: $m.angleOpen) { angle.padding(.top, 8) } label: { HStack(spacing: 8) { Text("Viewing Angle"); experimental } } }
+            if on || m.angle.tuned { angle }
             Button { Task { await m.stop() } } label: { Text("Stop Casting").frame(maxWidth: .infinity) }.controlSize(.extraLarge)
         }
     }
@@ -511,7 +512,18 @@ struct ContentView: View {
 
     private var angle: some View {
         card {
-            if let match = m.match { compare(match) } else { seat }
+            // The switch is always in sight once there is something to switch off.
+            HStack(spacing: 8) {
+                Text("Viewing Angle"); experimental; Spacer()
+                if m.angle.tuned { Toggle("Viewing Angle", isOn: $m.angle.on).toggleStyle(.switch).controlSize(.small).labelsHidden() }
+            }
+            HStack(alignment: .firstTextBaseline) {
+                Text(!m.angle.tuned ? "Not in use." : m.angle.on ? "On. The picture is changed for your seat." : "Off. The TV shows the original picture.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                if m.match == nil { Button(m.angleOpen ? "Done" : m.angle.tuned ? "Adjust" : "Set Up") { m.angleOpen.toggle() }.controlSize(.small) }
+            }
+            if let match = m.match { Divider(); compare(match) } else if m.angleOpen { Divider(); seat }
         }
     }
 
@@ -522,8 +534,6 @@ struct ContentView: View {
         choice("Seat", $m.angle.side, ["Left", "Center", "Right"])
         choice("Eye height", $m.angle.height, ["Low", "Level", "High"])
         if m.angle.tuned {
-            Divider()
-            row("Correct the picture", $m.angle.on)
             Slider(value: $m.angle.level, in: ViewingAngle.range, step: 0.05) { Text("Strength") } minimumValueLabel: { Text("Lighter").font(.callout) } maximumValueLabel: { Text("Darker").font(.callout) }
                 .labelsHidden().disabled(!m.angle.on)
         }
@@ -733,7 +743,7 @@ private struct ModeCard: View {
         func k(_ s: String) -> String { keys ? s : "" }
         return [.sectionHeader(title: "Picture Mode"), own("Auto", #selector(pickMode(_:)), k("1"), mods, tag: "auto"), own("Quick, for Working", #selector(pickMode(_:)), k("2"), mods, tag: "quick"),
                 own("Smooth, for Films", #selector(pickMode(_:)), k("3"), mods, tag: "smooth"), .separator(),
-                .sectionHeader(title: "Viewing Angle (Experimental)"), own("Correct the Picture", #selector(toggleAngle(_:))),
+                .sectionHeader(title: "Viewing Angle (Experimental)"), own("Viewing Angle Correction", #selector(toggleAngle(_:))),
                 own("Compare on the TV…", #selector(matchSeat(_:)))]
     }
 
@@ -914,6 +924,8 @@ func commandLine(_ args: [String]) async -> Int32 {
     shot("5-smooth", dark: true) { $0.extend = false; $0.sound = false; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Smooth video: 1.2 s behind, plus the TV's own delay." }
     shot("6-auto", dark: false) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind, 30 updates a second." }
     shot("7-angle", dark: false) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"; $0.angleOpen = true; $0.angle = ViewingAngle(on: true, tuned: true, level: 0.6, side: -1); $0.angleWork = "This Mac does this work." }
+    shot("14-angle-idle", dark: false) { $0.angleOpen = false; $0.angle = ViewingAngle(on: true, tuned: true, level: 0.2, side: -1) }
+    shot("15-angle-closed", dark: true) { $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"; $0.angleOpen = false; $0.angle = ViewingAngle(on: false, tuned: true, level: 0.2, side: -1) }
     shot("8-angle-new", dark: true) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"; $0.angleOpen = true; $0.angle = ViewingAngle() }
     shot("12-compare", dark: false) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"; $0.angleOpen = true; $0.angle = ViewingAngle(); $0.startMatch() }
     shot("13-compare-last", dark: true) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"; $0.angleOpen = true; $0.angle = ViewingAngle(); $0.startMatch(); while $0.match?.last == false { $0.pick($0.match!.pictures[0] > $0.match!.pictures[1] ? 1 : 2) } }
@@ -923,6 +935,24 @@ func commandLine(_ args: [String]) async -> Int32 {
         $0.guests = [tv, .init(id: "2", name: "Android, tx90pro", ip: "192.168.0.21", connected: false, cut: true, once: false), .init(id: "3", name: "iPad", ip: "192.168.0.22", connected: false, cut: false, once: true)] }
     shot("11-trusted", dark: false) { $0.devicesOpen = true; $0.devices = [Device(id: "1", name: "Sony BRAVIA 4K GB", print: "", added: Date(), seen: Date(timeIntervalSinceNow: -7200), ip: ""), Device(id: "2", name: "Android, tx90pro", print: "", added: Date(), seen: Date(timeIntervalSinceNow: -400000), ip: "")] }
     shot("4-problem", dark: true) { $0.message = "A second screen needs Screen Recording permission. Turn on TellyBeam in System Settings > Privacy & Security > Screen & System Audio Recording, then reopen the app." }
+}
+
+/// Two copies at once take two ports, and a TV stays with the first. So offer to close the one that is open already.
+@MainActor func onlyCopy() {
+    let me = NSRunningApplication.current
+    let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "").filter { $0 != me && $0.activationPolicy == .regular && !$0.isTerminated }
+    guard let other = others.first else { return }
+    let theirs = other.bundleURL.flatMap { NSDictionary(contentsOf: $0.appendingPathComponent("Contents/Info.plist"))?["CFBundleShortVersionString"] as? String }
+    let a = NSAlert()
+    a.messageText = "TellyBeam Is Already Open"
+    a.informativeText = "\(other.bundleURL?.path ?? "Another copy")\(theirs.map { ", version \($0)" } ?? "").\n\nWith two copies open, your TV can stay connected to the other one. Closing it stops its casting."
+    a.addButton(withTitle: "Close the Other Copy")
+    a.addButton(withTitle: "Keep the Other Copy")
+    NSApp.activate()
+    guard a.runModal() == .alertFirstButtonReturn else { other.activate(); exit(0) }
+    others.forEach { $0.terminate() }
+    let end = Date(timeIntervalSinceNow: 8)
+    while others.contains(where: { !$0.isTerminated }), Date() < end { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1)) }
 }
 
 signal(SIGPIPE, SIG_IGN)
@@ -942,6 +972,7 @@ if args.contains(where: { ["--discover", "--dlna", "--miracast", "--browser"].co
         let app = NSApplication.shared, delegate = AppDelegate()
         app.delegate = delegate
         app.setActivationPolicy(.regular)
+        onlyCopy()
         withExtendedLifetime(delegate) { app.run() }
     }
 }
