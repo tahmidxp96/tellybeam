@@ -1,0 +1,44 @@
+// Tries to get in without permission. node tests/security.js APP   (test pattern only; needs Chrome for the last part)
+const http=require('http'),net=require('net'),os=require('os'),fs=require('fs'),path=require('path'),{spawn}=require('child_process');
+const APP=process.argv[2],wait=ms=>new Promise(r=>setTimeout(r,ms)),kids=[];let bad=0;
+const ok=(n,c,x='')=>{console.log((c?'ok   ':'BAD  ')+n+(c?'':'  '+x));if(!c)bad++};
+const lan=Object.values(os.networkInterfaces()).flat().find(i=>i.family==='IPv4'&&!i.internal)?.address;
+function app(port,...more){const a={log:''},p=spawn(APP,['--browser','--test-pattern','--port',''+port,'--seconds','50',...more]);kids.push(p);p.stderr.on('data',d=>a.log+=d);a.p=p;return a}
+async function until(f,ms=8000){const t=Date.now();while(Date.now()-t<ms){const x=await f();if(x)return x;await wait(100)}return null}
+const get=(port,p,o={})=>new Promise(r=>{const q=http.get({host:o.host||'127.0.0.1',port,path:p,headers:o.headers||{},agent:false,timeout:4000},s=>{const b=[];s.on('data',d=>b.push(d));s.on('end',()=>r({code:s.statusCode,h:s.headers,b:Buffer.concat(b).toString('latin1')}))});q.on('timeout',()=>q.destroy());q.on('error',()=>r({code:0,h:{},b:''}))});
+const ws=(port,h={})=>new Promise(r=>{const c=net.connect(port,'127.0.0.1',()=>c.write('GET /ws HTTP/1.1\r\n'+Object.entries({Host:'127.0.0.1:'+port,Origin:'http://127.0.0.1:'+port,Upgrade:'websocket',Connection:'Upgrade','Sec-WebSocket-Key':'dGhlIHNhbXBsZSBub25jZQ==',...h}).map(x=>x.join(': ')).join('\r\n')+'\r\n\r\n'));let b='';const s={c,open:true,get b(){return b}};c.on('data',d=>{b+=d.toString('latin1');r(s)});c.on('close',()=>{s.open=false;r(s)});c.on('error',()=>{})});
+const key=r=>(String(r.h['set-cookie']||'').match(/tb=([0-9a-f]+)/)||[])[1],ck=k=>({headers:{Cookie:'tb='+k}});
+const priv=['/hi','/seg?0','/frame?1','/pcm?0','/aac?0','/note?x','/seat?on=1'];
+async function strangers(){const a=app(18310),url=await until(()=>(a.log.match(/CASTING.*:18310\/(\d{4})/)||[])[1]);ok('code is on by default',!!url,a.log);const C=url;
+ let r=[];for(const p of priv)r.push(await get(18310,p),await get(18310,'/'+C+p),await get(18310,p,ck('ab'.repeat(32))));ok('no picture, sound or controls without a key, also with the right code',r.every(x=>x.code===403),r.map(x=>x.code).join());
+ ok('socket refused without a key',(await ws(18310)).b.startsWith('HTTP/1.1 403'));
+ r=await get(18310,'/');ok('page holds no code and no Mac name',r.code===200&&!r.b.includes(C)&&!r.b.includes(os.hostname().split('.')[0]));
+ r=await get(18310,'/pair/ask');ok('asking needs the code first',!key(r)&&/4-digit/.test(r.b)&&!/ASK/.test(a.log));
+ r=await get(18310,'/'+C,{headers:{Host:'evil.example:18310'}});ok('a foreign host name is refused',r.code===403);
+ r=await get(18310,'/'+C,{headers:{Referer:'http://evil.example/','Sec-Fetch-Site':'cross-site','Sec-Fetch-Mode':'no-cors'}});ok('another web site cannot make the Mac ask',r.code===403&&!/ASK/.test(a.log));
+ r=await get(18310,'/'+C,{headers:{'User-Agent':'Mozilla/5.0 (Linux; Android 9; BRAVIA 4K GB Build/PTT1; wv) <script>'}});const k=key(r),n=(r.b.match(/<h1>(\d\d)</)||[])[1];
+ ok('right code only leads to a question on the Mac',!!k&&a.log.includes('ASK '+n+' Sony BRAVIA 4K GB\n'),a.log.slice(-200));
+ ok('the key does nothing before the answer',(await get(18310,'/hi',ck(k))).code===403&&JSON.parse((await get(18310,'/pair/state',ck(k))).b).s==='wait');
+ ok('cookie is closed to scripts and other sites',/HttpOnly/.test(r.h['set-cookie'])&&/SameSite=Lax/.test(r.h['set-cookie']));
+ let codes=[];for(let i=0;i<14;i++){const c=String((+C+1+i)%10000).padStart(4,'0');codes.push((await get(18310,'/'+c,{host:lan})).code)}ok('guessing stops after 10 codes',codes.filter(x=>x===404).length===10&&codes[13]===403,codes.join());
+ const idle=net.connect(18310,'127.0.0.1');let gone=false;idle.on('close',()=>gone=true);idle.on('error',()=>{});const many=Array.from({length:30},()=>{const c=net.connect(18310,'127.0.0.1');c.alive=true;c.on('close',()=>c.alive=false);c.on('error',()=>{});return c});await wait(700);
+ ok('a flood of connections is cut',many.filter(c=>c.alive).length<=16);many.forEach(c=>c.destroy());await wait(16000);ok('silent connections are closed',gone)}
+async function allowed(){const a=app(18320,'--answer','yes','--forget','9');const C=await until(()=>(a.log.match(/CASTING.*:18320\/(\d{4})/)||[])[1]);const k=key(await get(18320,'/'+C));await wait(300);
+ let r=await get(18320,'/hi',ck(k));ok('allowed device gets in, and is on the list',r.code===200&&!!await until(()=>/GUESTS .*=on/.test(a.log),3000),r.code);
+ ok('it needs no code next time',(await get(18320,'/0000',ck(k))).h.location==='/');
+ const s=await ws(18320,{Cookie:'tb='+k});ok('its socket opens',s.b.startsWith('HTTP/1.1 101'));ok('not for a page of another site',(await ws(18320,{Cookie:'tb='+k,Origin:'http://evil.example'})).b.startsWith('HTTP/1.1 403'));
+ if(lan)ok('a copied key fails from another address',(await get(18320,'/hi',{...ck(k),host:lan})).code===403&&/also used from/.test(a.log));
+ const t=setInterval(()=>get(18320,'/hi',ck(k)),1500);await until(()=>!s.open,12000);clearInterval(t);ok('Remove closes its open socket at once',!s.open);ok('and its key is worthless',(await get(18320,'/hi',ck(k))).code===403)}
+async function refused(){const a=app(18330,'--answer','no','--no-code');await until(()=>/CASTING/.test(a.log));let r=await get(18330,'/pair');ok('without a code, a new device still has to ask',/Ask the Mac/.test(r.b)&&!key(r));
+ const k=key(await get(18330,'/pair/ask'));await wait(300);ok('Don\'t Allow keeps it out',JSON.parse((await get(18330,'/pair/state',ck(k))).b).s==='no'&&(await get(18330,'/hi',ck(k))).code===403);
+ const n=(a.log.match(/ASK/g)||[]).length;await get(18330,'/pair/ask');await wait(200);ok('and it cannot keep asking',(a.log.match(/ASK/g)||[]).length===n)}
+async function browser(){const a=app(18340,'--answer','once','--cut','12'),dir=fs.mkdtempSync(path.join(os.tmpdir(),'sec-'));const C=await until(()=>(a.log.match(/CASTING.*:18340\/(\d{4})/)||[])[1]);
+ const c=spawn('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',['--headless=new','--user-data-dir='+dir,'--remote-debugging-port=18342','--no-first-run','--mute-audio','about:blank'],{stdio:'ignore'});kids.push(c);
+ const t=await until(async()=>{try{return(await(await fetch('http://127.0.0.1:18342/json')).json()).find(x=>x.type==='page')}catch(e){}});const w=new WebSocket(t.webSocketDebuggerUrl);await new Promise(r=>w.onopen=r);let id=0;const q={};w.onmessage=m=>{const d=JSON.parse(m.data);if(q[d.id])q[d.id](d)};
+ const send=(method,params={})=>new Promise(r=>{q[++id]=r;w.send(JSON.stringify({id,method,params}))}),ev=async x=>(await send('Runtime.evaluate',{expression:x,returnByValue:true})).result?.result?.value;
+ await send('Page.enable');await send('Page.navigate',{url:'http://127.0.0.1:18340/'});ok('a new browser ends up at the code',!!await until(()=>ev("location.pathname==='/pair'&&/4-digit/.test(document.body.textContent)")));
+ await send('Page.navigate',{url:'http://127.0.0.1:18340/'+C});ok('after Allow it plays by itself',!!await until(()=>ev("location.pathname==='/'&&typeof state0!=='undefined'&&state0==='ok'")));
+ ok('Disconnect takes the picture away and says so',!!await until(()=>ev("location.pathname==='/pair'&&/Disconnected/.test(document.body.textContent)"),20000));ok('allowed once is marked as such',/=on once/.test(a.log));
+ await ev("document.querySelector('button').click()");ok('and it may ask again',!!await until(()=>ev("location.pathname==='/'&&typeof state0!=='undefined'&&state0==='ok'")))}
+setTimeout(()=>{console.log('BAD  timed out');kids.forEach(k=>k.kill());process.exit(1)},55000);
+Promise.all([strangers(),allowed(),refused(),browser()]).catch(e=>ok('ran to the end',false,e.stack)).then(()=>{kids.forEach(k=>k.kill());console.log(bad?bad+' BAD':'all security checks ok');setTimeout(()=>process.exit(bad?1:0),300)});

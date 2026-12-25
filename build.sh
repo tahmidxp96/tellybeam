@@ -20,7 +20,8 @@ for P in $PIDS; do wait "$P"; done
 lipo -create "$O"/TellyBeam-* -output "$APP/Contents/MacOS/TellyBeam"
 # A fixed local certificate lets macOS keep the Screen Recording permission across updates; without it, sign ad hoc.
 ID=$(security find-identity -p codesigning | awk '/"CastMirror Local Signing"/ {print $2; exit}')
-codesign --force --sign "${ID:--}" "$APP"
+# The hardened runtime keeps other programs from loading code into the app and borrowing its Screen Recording permission.
+codesign --force --options runtime --sign "${ID:--}" "$APP"
 if [ "$1" = "--release" ]; then
   ditto -c -k --keepParent "$APP" dist/TellyBeam.zip
   (cd dist && shasum -a 256 TellyBeam.zip > TellyBeam.zip.sha256 && cat TellyBeam.zip.sha256)

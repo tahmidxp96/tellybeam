@@ -121,8 +121,21 @@ Installing needs a browser that offers it. Most refuse on plain http addresses a
 The captured picture is lent to the graphics chip for reading only, and copied first if macOS refuses even that; the log says "Viewing angle on this Mac works" or why it failed.
 Light, Medium and Strong are further apart, and the TV shows a short notice after every change. If WebGL does not start on a TV, its report now includes the reason.
 
-## Updates (2.11)
-`Sources/Updater.swift` follows GitHub's link to the newest release at most about once a day (`updateCheck`), downloads `TellyBeam.zip` and accepts it only if it is signed with
-TellyBeam's certificate (`Update.signer`, the same rule as in `install.sh`), carries the version the release names, and is newer than the running one. The new app is copied beside the old one and
-the two are swapped with `renamex_np(RENAME_SWAP)`, so there is always a complete app in place. If that is refused, `hdiutil` makes a disk image with a link to Applications.
-Copies people build themselves are signed differently and never replace themselves. Checks: `tests/update.sh`.
+## Updates (2.12)
+`Sources/Updater.swift` follows GitHub's link to the newest release about once a day (`updateCheck`) and compares the version in it. A newer one is offered once in a message (`updateAsked`), never while casting,
+and then stays in the window and menus. The app only opens the release page; it downloads and installs nothing. (2.11 installed updates itself.) Checks: `tests/update.sh`.
+
+## Sound on slow connections (2.12)
+Measured with `node tests/slow_net.js APP quick|auto good|slow|verylow|stalls`, which puts a pretend slow line between the app and Chrome. What was wrong in 2.11, and what changed:
+- After a pause the TV had no old sound left, but had to go back 1.5 to 3 s to match the video: it repeated the same 50 ms until level. Now it waits in silence, at most one jump in 3 s.
+- Sound took 1.5 Mbps whatever the line. `LightSound.swift` (IMA ADPCM, 0.4 Mbps) is used at the start and at any sign of trouble; full sound returns when the line has room (`Health.roomy`) and has been calm.
+- The Mac dropped sound older than 0.8 s; it now resends up to 2.5 s, light and in pieces of half a second.
+- The reserve (`lead`) grows from 0.15 to 0.8 s when needed and shrinks again. Running dry fades out and in.
+- While a piece of sound is held up, pictures wait (`soundIsLate`). Sound that ran out, and video pieces that take nearly as long to arrive as they play, now lower the quality at once.
+
+## Who may watch (2.12)
+Every path except the page shell, its icon and `/who` needs a key: 256 random bits in an HttpOnly, SameSite cookie. The Mac stores only its SHA-256 (`Trust.swift`). A key is made at `/CODE` or `/pair/ask` and starts to work when
+the person at the Mac clicks Allow; both screens show the same number. Allowed devices need no code. Cutting or removing a device closes its open connections. One key works from one address at a time.
+Also: only local addresses may connect, few connections without a key and only for 15 s, 10 wrong codes per address and 40 in all, no foreign host names or sites, hardened runtime, log readable by its owner only.
+Not covered: HTTP is not encrypted, so someone who can listen in on the network can see the picture and copy a key. TVs reject home-made certificates, and scripts get no Web Crypto on plain HTTP. Checks: `node tests/security.js APP`.
+The code was switched on once for everybody at the first start of 2.12.

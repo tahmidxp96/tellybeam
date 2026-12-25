@@ -62,9 +62,9 @@ The first time, macOS says it can't check the app. TellyBeam is not notarized, b
 curl -fsSL https://raw.githubusercontent.com/tahmidxp96/tellybeam/main/install.sh | sh
 ```
 
-[The script](install.sh) checks the download's checksum and TellyBeam's own signature. macOS doesn't show its "can't check the app" message for files downloaded this way, so read the script first if you want to know what it does.
+[The script](install.sh) checks that the download is complete and undamaged. macOS doesn't show its "can't check the app" message for files downloaded this way, so read the script first if you want to know what it does.
 
-**Updates:** from version 2.11, TellyBeam checks GitHub once a day, downloads a new version in the background and asks before it closes and installs. It waits until you stop casting. If macOS doesn't let it replace itself, it opens a window where you drag it to Applications. Turn this off with **TellyBeam → Check for Updates Automatically**.
+**Updates:** TellyBeam checks GitHub once a day and tells you when there is a new version. Click **Open Download Page**, then replace the app as you did the first time, or run the Terminal command again. Turn the check off with **TellyBeam → Check for Updates Automatically**.
 
 When you first cast, macOS asks for **Screen Recording** permission. Allow it, then reopen TellyBeam.
 
@@ -84,7 +84,8 @@ The Mac serves one web page on your own network and the TV opens it. The picture
 
 ## Good to know
 
-- **Use it on a network you trust.** The stream is not encrypted. Turn on **Require a code to watch** to keep other people on the network out.
+- **You decide who watches.** A new device needs the 4-digit code, and then you click **Allow** on the Mac. The Mac lists the devices, and you can disconnect or remove them at any time.
+- **Use it on a network you trust.** The stream is not encrypted, so someone who can listen in on your network could see it.
 - **Protected video stays black.** Netflix, Apple TV and similar services block screen capture. Use the TV's own app for those.
 - **Not for fast games.** There is always some delay.
 - **The second screen uses an undocumented part of macOS,** so a macOS update could break it.

@@ -1,10 +1,9 @@
 #!/bin/sh
 # Installs or updates TellyBeam from its newest GitHub release.
-# Checks the download's checksum and that it is signed with TellyBeam's own certificate.
+# Checks that the download is complete and undamaged.
 set -eu
 URL=https://github.com/tahmidxp96/tellybeam/releases/latest/download
 DIR=${TELLYBEAM_DIR:-/Applications}
-SIGNER='identifier "local.tellybeam" and certificate leaf = H"a946cd71b7a993482a95825aa83f6287b4a274f7"'
 stop() { echo "TellyBeam was not installed: $1" >&2; exit 1; }
 
 [ "$(uname)" = Darwin ] || stop "it needs a Mac."
@@ -17,7 +16,7 @@ curl -fsSL "$URL/TellyBeam.zip" -o "$T/TellyBeam.zip"
 curl -fsSL "$URL/TellyBeam.zip.sha256" -o "$T/TellyBeam.zip.sha256"
 (cd "$T" && shasum -a 256 -c TellyBeam.zip.sha256 >/dev/null) || stop "the download is damaged."
 ditto -x -k "$T/TellyBeam.zip" "$T/new"
-codesign --verify --strict --all-architectures -R="$SIGNER" "$T/new/TellyBeam.app" || stop "the signature is not TellyBeam's."
+codesign --verify --strict --all-architectures "$T/new/TellyBeam.app" || stop "the app is damaged."
 
 [ ! -e "$DIR/TellyBeam.app" ] || mv "$DIR/TellyBeam.app" "$T/old"
 if ! ditto "$T/new/TellyBeam.app" "$DIR/TellyBeam.app"; then

@@ -37,6 +37,8 @@ struct Health {
     private(set) var level = 1, picture = 1
     private(set) var kbps = 0.0, limit = Limit.none, quick = false
     private(set) var seen = Date.distantPast
+    var load = 0.0          // share of the time the connection is busy with the video
+    private var shortAt = Date.distantPast
     private var waits = 0, rough = 0, goodSince: Date?, raised = Date.distantPast, lowered = Date.distantPast, holdoff = 60.0
 
     /// A report from smooth video, every 10 s.
@@ -51,7 +53,7 @@ struct Health {
         else if dropped > 0.1 { lower(.player, now) }
         else if rough >= 2 { lower(kbps > need * 4 ? .player : .network, now) }
         else if new == 0 {
-            let up = level > 0 && (kbps == 0 ? level > 1 : kbps >= Double(Quality.ladder[level - 1].bitrate) / 1000 * 2.5)
+            let up = level > 0 && load < 0.5 && (kbps == 0 ? level > 1 : kbps >= Double(Quality.ladder[level - 1].bitrate) / 1000 * 2.5)
             if steady(now, up) { level -= 1 }
         }
     }
@@ -60,6 +62,20 @@ struct Health {
         seen = now
         // Right after a step down, the delay still comes from before it.
         if now.timeIntervalSince(lowered) > 15 { lower(.network, now) }
+    }
+    /// Whether the connection has room for the full sound.
+    var roomy: Bool { quick ? picture <= 1 : level <= 1 && load < 0.5 }
+    /// The pieces of video take nearly as long to arrive as they play.
+    mutating func overloaded(kbps k: Double, now: Date = Date()) {
+        seen = now; kbps = k
+        if now.timeIntervalSince(lowered) > 8 { lower(.network, now) }
+    }
+    /// The sound ran out on the TV: make room for it.
+    mutating func soundShort(now: Date = Date()) {
+        guard now.timeIntervalSince(shortAt) > 10 else { return }
+        shortAt = now
+        if quick { if picture < Quality.pictures.count - 1 { picture += 1 }; penalise(now); if picture > 2, limit != .stalled { limit = .network } }
+        else if now.timeIntervalSince(lowered) > 8 { lower(.network, now) }
     }
     mutating func gaveUpOnVideo(now: Date = Date()) { seen = now; quick = true; limit = .stalled }
     mutating func smallScreen() { level = max(level, Quality.hd720) }
@@ -71,6 +87,7 @@ struct Health {
             if picture < Quality.pictures.count - 1 { picture += 1 }
             penalise(now)
             if limit != .stalled, picture > 2 { limit = .network }
+            if picture > 2 { level = max(level, 2) }        // smooth video would start too heavy
         } else if t < 0.055 { if steady(now, picture > 0) { picture -= 1 } } else { goodSince = nil }
     }
     mutating func stillWatching(now: Date = Date()) { seen = now; quick = true }

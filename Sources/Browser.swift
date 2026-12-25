@@ -35,7 +35,7 @@ final class BrowserSession: CastSession {
     private var still = false, changedAt = 0.0, otherSince: Double?
 
     private struct Wait {
-        let v: Viewer, from: Int, base: Double, frames: Int
+        let v: Viewer, ip: String, from: Int, base: Double, frames: Int
         let sound, whole, split: Bool, shift: Double     // shift: play the sound this much later. whole: pieces start at a keyframe; split: picture and sound apart
     }
     // Quick mode: only the squares that changed, pushed the moment they change.
@@ -45,14 +45,70 @@ final class BrowserSession: CastSession {
     private var aac: [(n: Int, data: [UInt8], time: Double)] = [], aacNext = 1, waitingAAC: [(v: Viewer, from: Int, base: Int)] = []
     private var mouse = MouseWatch(), motion: [Double] = [], autoOn: Set<String> = []       // auto mode
     private var peak: Int32 = 0, levelBytes = 0
-    private var pcm = Data(), pcmEnd = 0, pcmFilm = 0.0, waitingSound: [(v: Viewer, from: Int)] = []     // positions in bytes
+    private var pcm = Data(), pcmEnd = 0, pcmFilm = 0.0, waitingSound: [(v: Viewer, from: Int, ip: String, can: Bool, light: Bool)] = []     // positions in bytes
+    private var soundSent: [String: Double] = [:], lightFor: Set<String> = []       // when sound went out that has not been answered yet; viewers on slow connections
+    private var pieces: [String: (at: Double, seconds: Double, bytes: Int, load: Double, sum: (bytes: Double, time: Double), count: Int)] = [:]
 
     private final class Viewer {
-        let c: NWConnection
-        init(_ c: NWConnection) { self.c = c }
+        let c: NWConnection, ip: String
+        var device: String?         // set once it has shown the key of an allowed device
+        init(_ c: NWConnection) { self.c = c; ip = Net.ipv4(c.endpoint) ?? "?" }
     }
 
-    init(_ s: StreamSettings) {
+    // Who may watch. Nothing of the screen or the sound goes to a device that was not allowed on this Mac.
+    struct Guest: Identifiable, Equatable { let id: String, name: String, ip: String, connected: Bool, cut: Bool, once: Bool }
+    var onAsks: (([Ask]) -> Void)?, onGuests: (([Guest]) -> Void)?
+    private let trust: Trust
+    private var asks: [String: Ask] = [:]                    // by the fingerprint of the key they will get
+    private var once: [String: Device] = [:]                 // allowed for this cast only
+    private var cutOff: Set<String> = [], inUse: [String: (ip: String, at: Double)] = [:], refused: [String: Double] = [:], wrongCodes = 0
+    private var guestsSaid: [Guest] = []
+
+    private func known(_ print: String) -> Device? { trust.find(print) ?? once[print] }
+    private func tellAsks() { onAsks?(asks.values.filter { $0.answer == .wait }.sorted { $0.at < $1.at }) }
+    private func tellGuests() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let g = (trust.devices.map { ($0, false) } + once.values.map { ($0, true) }).map { d, o in
+            Guest(id: d.id, name: d.name, ip: inUse[d.id]?.ip ?? d.ip, connected: !cutOff.contains(d.id) && (inUse[d.id].map { now - $0.at < 13 } ?? false), cut: cutOff.contains(d.id), once: o) }
+            .sorted { ($0.connected ? 0 : 1, $0.name, $0.id) < ($1.connected ? 0 : 1, $1.name, $1.id) }
+        if g != guestsSaid { guestsSaid = g; onGuests?(g) }
+    }
+
+    func answer(_ id: String, allow: Bool, forGood: Bool) {
+        q.async {
+            guard let (print, a) = self.asks.first(where: { $0.value.id == id && $0.value.answer == .wait }) else { return }
+            self.asks[print]!.answer = allow ? .yes : .no
+            if !allow { self.refused[a.ip] = ProcessInfo.processInfo.systemUptime }
+            else if let d = self.known(print) { self.cutOff.remove(d.id) }
+            else {
+                let d = Device(id: UUID().uuidString, name: a.name, print: print, added: Date(), seen: Date(), ip: a.ip)
+                if forGood { self.trust.add(d) } else { self.once[print] = d }
+            }
+            logLine("Device \(a.name) at \(a.ip): " + (allow ? forGood ? "allowed" : "allowed once" : "refused"))
+            self.tellAsks(); self.tellGuests()
+        }
+    }
+
+    /// Ends what a device is watching now. It has to ask again to come back during this cast.
+    func cut(_ id: String) { q.async { self.cutOff.insert(id); self.drop(id); self.tellGuests() } }
+    func uncut(_ id: String) { q.async { self.cutOff.remove(id); self.tellGuests() } }
+    /// The device is a stranger again.
+    func forget(_ id: String) {
+        q.async {
+            self.trust.remove(id); self.once = self.once.filter { $0.value.id != id }; self.cutOff.remove(id)
+            self.drop(id); self.tellGuests()
+        }
+    }
+    private func drop(_ id: String) {
+        let ip = inUse.removeValue(forKey: id)?.ip
+        for (k, v) in viewers where v.device == id { links[k] = nil; v.c.forceCancel() }
+        if let ip { seenAt[ip] = nil; health[ip] = nil; autoOn.remove(ip); angleCan[ip] = nil; lightFor.remove(ip); soundSent[ip] = nil }
+        if inUse.isEmpty, !status.isEmpty { status = ""; onStatus?("") }
+        logLine("Device cut off"); adapt(); sharePointer()
+    }
+
+    init(_ s: StreamSettings, trust: Trust = .shared) {
+        self.trust = trust
         var s = s
         let first = Quality.ladder[1]     // starts good, and rises once the TV proves it can follow
         s.bitrate = first.bitrate
@@ -231,7 +287,10 @@ final class BrowserSession: CastSession {
 
     private func accept(_ c: NWConnection) {
         let v = Viewer(c), id = ObjectIdentifier(v)
+        // Strangers get little: only from this network, a few connections at a time, and not for long.
+        guard Trust.near(v.ip), viewers.count < 120, viewers.values.filter({ $0.ip == v.ip && $0.device == nil }).count < 16 else { return c.cancel() }
         viewers[id] = v
+        q.asyncAfter(deadline: .now() + 15) { [weak v] in if let v, v.device == nil { v.c.cancel() } }
         c.stateUpdateHandler = { [weak self, weak v] st in
             switch st {
             case .failed, .cancelled:
@@ -260,7 +319,7 @@ final class BrowserSession: CastSession {
     private func reply(_ v: Viewer, _ status: String, _ type: String, _ body: String) { reply(v, status, type, Data(body.utf8)) }
 
     private func reply(_ v: Viewer, _ status: String, _ type: String, _ body: Data, _ extra: String = "", store: Bool = false) {
-        let h = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\n\(extra)Cache-Control: \(store ? "max-age=31536000" : "no-store")\r\nReferrer-Policy: no-referrer\r\nConnection: keep-alive\r\n\r\n"
+        let h = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\n\(extra)Cache-Control: \(store ? "max-age=31536000" : "no-store")\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: keep-alive\r\n\r\n"
         v.c.send(content: Data(h.utf8) + body, completion: .contentProcessed { _ in })
         read(v, Data())
     }
@@ -280,24 +339,30 @@ final class BrowserSession: CastSession {
             guard near || from.isEmpty else { return reply(v, "403 Forbidden", "text/plain", "") }
             return reply(v, "200 OK", "application/json", (try? JSONSerialization.data(withJSONObject: ["tellybeam": 1, "castmirror": 1, "id": Self.macID, "name": Self.macName])) ?? Data(), from.isEmpty ? "" : "Access-Control-Allow-Origin: \(from)\r\n")
         }
-        if !settings.pageCode {
-            // Without a code, refuse host names, so a web site cannot point its own name here and read the screen.
-            let host = request.components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix("host:") }?.dropFirst(5).trimmingCharacters(in: .whitespaces) ?? ""
-            guard host.isEmpty || IPv4Address(String(host.split(separator: ":").first ?? "")) != nil else { return reply(v, "403 Forbidden", "text/plain", "Use the address shown on the Mac.") }
-            if let p = parts.first, p.count == 4, Int(p) != nil { parts.removeFirst() }     // an address saved with an old code
-            if parts.first != "favicon.ico" { parts.insert(code, at: 0) }
+        func header(_ k: String) -> String { request.components(separatedBy: "\r\n").dropFirst().first { $0.lowercased().hasPrefix(k + ":") }?.dropFirst(k.count + 1).trimmingCharacters(in: .whitespaces) ?? "" }
+        // Refuse host names, so that a web site cannot point its own name here, and requests that come from another site's page.
+        let host = header("host"), from = header("referer")
+        guard host.isEmpty || Trust.IPv4(String(host.split(separator: ":").first ?? "")) != nil else { return reply(v, "403 Forbidden", "text/plain", "Use the address shown on the Mac.") }
+        guard header("sec-fetch-site") != "cross-site" || header("sec-fetch-mode") == "navigate", from.isEmpty || from.hasPrefix("http://\(host)/") || header("sec-fetch-mode") == "navigate" || header("sec-fetch-mode").isEmpty && parts.isEmpty
+        else { return reply(v, "403 Forbidden", "text/plain", "") }
+        var typed: String?
+        if let p = parts.first, p.count == 4, p.allSatisfy(\.isASCII), Int(p) != nil { typed = p; parts.removeFirst() }
+        let key = header("cookie").components(separatedBy: ";").map { $0.trimmingCharacters(in: .whitespaces) }.first { $0.hasPrefix("tb=") }.map { String($0.dropFirst(3).prefix(80)) }
+        let print = key.map(Trust.fingerprint), now = ProcessInfo.processInfo.systemUptime
+        if parts.first == "pair" || typed != nil && parts.isEmpty { return pair(v, typed, parts.dropFirst().first, print, header("user-agent")) }
+        // The page itself, its icon and its version are the same for everybody and hold nothing of this Mac. All the rest needs the key of an allowed device.
+        if let what = parts.first, !["app.appcache", "app.webmanifest", "icon.png"].contains(what) {
+            if what == "favicon.ico" { return reply(v, "404 Not Found", "text/plain", "") }
+            guard let print, let d = known(print), !cutOff.contains(d.id) else { return reply(v, "403 Forbidden", "text/plain", "") }
+            // One key belongs to one device. A copy that shows up elsewhere while the real one is watching gets nothing.
+            if let u = inUse[d.id], u.ip != ip, now - u.at < 13 { logLine("The key of \(d.name) was also used from \(ip): refused"); return reply(v, "403 Forbidden", "text/plain", "") }
+            if inUse[d.id]?.ip != ip { trust.saw(d.id, ip); logLine("Device \(d.name) connected from \(ip)") }
+            v.device = d.id; inUse[d.id] = (ip, now)
+            if what != "note" { seenAt[ip] = now }
         }
-        guard let given = parts.first else { return reply(v, "200 OK", "text/html; charset=utf-8", codePage) }
-        if given == "favicon.ico" { return reply(v, "404 Not Found", "text/plain", "") }
-        // Four digits are easy on a TV remote, so limit guessing instead of lengthening the code.
-        guard badTries[ip, default: []].count < 10 else { return reply(v, "403 Forbidden", "text/plain", "Too many wrong codes. Restart casting on the Mac.") }
-        guard given == code else {
-            badTries[ip, default: []].insert(String(given.prefix(20)))      // a saved page asks several times with the same old code
-            return reply(v, "404 Not Found", "text/html; charset=utf-8", codePage)
-        }
-        if let what = parts.dropFirst().first, what != "app.appcache", what != "note" { seenAt[ip] = ProcessInfo.processInfo.systemUptime }
+        parts.insert(code, at: 0)
         switch parts.dropFirst().first {
-        case "app.appcache" where !settings.pageCode:
+        case "app.appcache":
             reply(v, "200 OK", "text/cache-manifest", Data("CACHE MANIFEST\n# \(pageVersion)\nNETWORK:\n*\n".utf8))
         case "app.webmanifest":
             let icons = [192, 512].map { ["src": "icon.png?\($0)", "sizes": "\($0)x\($0)", "type": "image/png"] }
@@ -332,15 +397,16 @@ final class BrowserSession: CastSession {
             angleCan[ip] = nil
             // The TV keeps the page, so that it opens when the Mac is off or has moved. It asks for the current version by itself, see fresh().
             let page = viewerPage.replacingOccurrences(of: "@V@", with: pageVersion)
-                .replacingOccurrences(of: "@M@", with: settings.pageCode ? "" : " manifest=\"/app.appcache\"")
-                .replacingOccurrences(of: "@B@", with: settings.pageCode ? "/\(code)" : "")
+                .replacingOccurrences(of: "@M@", with: " manifest=\"/app.appcache\"")
+                .replacingOccurrences(of: "@B@", with: "")
             reply(v, "200 OK", "text/html; charset=utf-8", Data(page.utf8), store: true)
         case "seg":
             lastSegment = Date()
             if !videoOn { videoOn = true; ring = []; pipeline.setVideo(true) }
             let args = (target.count > 1 ? target[1] : "").split(separator: "&").map(String.init)
+            if args.first == "0" { pieces[ip] = nil } else { pieceLanded(ip) }
             func arg(_ k: String) -> String? { args.first { $0.hasPrefix(k + "=") }.map { String($0.dropFirst(k.count + 1)) } }
-            waitingSegments.append(Wait(v: v, from: args.first.flatMap { Int($0) } ?? 0, base: arg("b").flatMap(Double.init) ?? 0,
+            waitingSegments.append(Wait(v: v, ip: ip, from: args.first.flatMap { Int($0) } ?? 0, base: arg("b").flatMap(Double.init) ?? 0,
                                         frames: min(max(arg("n").flatMap { Int($0) } ?? 3, 1), 60), sound: arg("a") != "0",
                                         whole: arg("k") == "1", split: arg("s") == "1", shift: min(max((arg("o").flatMap(Double.init) ?? 0) / 1000, -0.4), 0.4)))
             serveSegments()
@@ -383,8 +449,12 @@ final class BrowserSession: CastSession {
             serveAAC()
         case "pcm":
             guard settings.audio else { return reply(v, "404 Not Found", "text/plain", "") }
-            waitingSound.append((v, Int(target.count > 1 ? target[1].split(separator: "&").first ?? "" : "") ?? 0))
+            let a = (target.count > 1 ? target[1] : "").split(separator: "&"), light = a.contains("z=1")
+            soundSent[ip] = nil         // asking for more means that the last piece has arrived
+            if light { lightFor.insert(ip) } else { lightFor.remove(ip) }
+            waitingSound.append((v, a.first.flatMap { Int($0) } ?? 0, ip, light || a.contains("z=0"), light))
             serveSound()
+            pump()
         case "note":
             let note = (target.count > 1 ? String(target[1]) : "").removingPercentEncoding ?? ""
             logLine("Viewer \(ip): \(note.filter { $0.isASCII && !$0.isNewline }.prefix(400))")
@@ -394,11 +464,53 @@ final class BrowserSession: CastSession {
         }
     }
 
+    /// A new device: the code first when that is on, and then a person at the Mac has to allow it.
+    private func pair(_ v: Viewer, _ typed: String?, _ what: String?, _ print: String?, _ agent: String) {
+        let now = ProcessInfo.processInfo.systemUptime, html = "text/html; charset=utf-8"
+        func say(_ title: String, _ text: String, _ more: String = "") { reply(v, "200 OK", html, pairPage(title, text, more)) }
+        asks = asks.filter { now - $0.value.at < 120 }
+        let d = print.flatMap(known), cut = d.map { cutOff.contains($0.id) } ?? false
+        if what == "state" {
+            let a = print.flatMap { asks[$0] }
+            return reply(v, "200 OK", "application/json", "{\"s\":\"\(d != nil && !cut ? "yes" : a == nil ? "gone" : a!.answer == .no ? "no" : "wait")\"}")
+        }
+        let again = "<button autofocus onclick=\"location.href='/pair/ask'\">Ask the Mac</button>"
+        if let d, !cut {
+            if let u = inUse[d.id], u.ip != v.ip, now - u.at < 13 { return say("Already in use", "This device's key is being used somewhere else. Remove the device on the Mac, then connect again.") }
+            return reply(v, "302 Found", "text/plain", Data(), "Location: /\r\n")
+        }
+        if let t = refused[v.ip], now - t < 300 { return say("Not allowed", "The Mac declined this device. You can ask again in a few minutes, or stop and start casting.") }
+        if let print, let a = asks[print], a.answer == .wait { return say(a.number, waiting, pairWait) }
+        if settings.pageCode, !cut {
+            // Four digits are easy on a TV remote, so limit guessing instead of lengthening the code. The person at the Mac still has the last word.
+            guard badTries[v.ip, default: []].count < 10, wrongCodes < 40 else { return reply(v, "403 Forbidden", "text/plain", "Too many wrong codes. Restart casting on the Mac.") }
+            guard let typed else { return reply(v, "200 OK", html, codePage) }
+            guard typed == code else {
+                if badTries[v.ip, default: []].insert(typed).inserted { wrongCodes += 1 }
+                return reply(v, "404 Not Found", html, codePage)
+            }
+        } else if typed == nil, what != "ask" {
+            return say(cut ? "Disconnected" : "New device", cut ? "This device was disconnected on the Mac." : "The Mac has to allow this device before it can show anything.", again)
+        }
+        asks = asks.filter { $0.value.ip != v.ip || $0.value.answer != .wait }
+        guard asks.values.filter({ $0.answer == .wait }).count < 3 else { return say("One moment", "Other devices are asking too. Try again in a minute.", again) }
+        let key = Trust.newKey(), mark = cut ? print! : Trust.fingerprint(key)
+        let a = Ask(id: UUID().uuidString, name: d?.name ?? Trust.name(agent), ip: v.ip, number: String(format: "%02d", Int.random(in: 10...99)), at: now)
+        asks[mark] = a
+        logLine("Device \(a.name) at \(a.ip) asks to watch")
+        tellAsks()
+        q.asyncAfter(deadline: .now() + 121) { self.asks = self.asks.filter { ProcessInfo.processInfo.systemUptime - $0.value.at < 120 }; self.tellAsks() }
+        // The key works only after the answer. Scripts cannot read it, and other sites cannot use it.
+        reply(v, "200 OK", html, pairPage(a.number, waiting, pairWait), cut ? "" : "Set-Cookie: tb=\(key); Path=/; Max-Age=34560000; HttpOnly; SameSite=Lax\r\n")
+    }
+    private var waiting: String { "Click Allow in TellyBeam on the Mac, if it shows this number." }
+
     /// Turns the viewer's own reports into one line for the app window.
     private func watch(_ note: String, _ ip: String) {
         defer { adapt() }
         if note.hasPrefix("angle: ") { angleCan[ip] = note.hasPrefix("angle: tv ok"); shareAngle() }
         if note.hasPrefix("catching up") { health[ip, default: Health()].fellBehind() }
+        if note.hasPrefix("sound short") { health[ip, default: Health()].soundShort() }
         if note.hasPrefix("simple mode: every way") { health[ip, default: Health()].gaveUpOnVideo() }
         if note.hasPrefix("screen "), let w = note.split(separator: " ").dropFirst().first.flatMap({ Int($0) }), w < 1200 { health[ip, default: Health()].smallScreen() }
         let words = note.split(separator: " ")
@@ -444,6 +556,7 @@ final class BrowserSession: CastSession {
         let now = ProcessInfo.processInfo.systemUptime
         shareAngle()
         sharePointer()
+        tellGuests()
         if now - changedAt >= 5 {
             // Judge the screen over 5 s, and change our mind only after 15 s, as a new size briefly interrupts the TV.
             let calm = Double(pipeline.takeChanges()) / max(5, min(now - changedAt, 60)) < 6
@@ -487,6 +600,7 @@ final class BrowserSession: CastSession {
         let keys = ring.indices.filter { ring[$0].key && ring[$0].video }
         waitingSegments.removeAll { w in
             let least = max(1, w.frames * quality.fps / 30)
+            if w.from != 0, soundIsLate(w.ip, 0.6) { return false }
             if w.from != 0, abs(w.from) < sizeSeq { reply(w.v, "409 Conflict", "text/plain", ""); return true }
             var start = ring.firstIndex { $0.seq >= abs(w.from) }
             var sound = w.from > 0, base = w.base      // a negative position marks a viewer that joined without sound
@@ -535,6 +649,8 @@ final class BrowserSession: CastSession {
                 body = header(true, sound) + mp4.fragment([vrun] + (arun.map { [$0] } ?? []))
                 first = body.count
             }
+            let seconds = Double(pictures.count) / Double(quality.fps), was = pieces[w.ip]
+            pieces[w.ip] = (ProcessInfo.processInfo.systemUptime, seconds, body.count, was?.load ?? 0.3, was?.sum ?? (0, 0), was?.count ?? 0)
             reply(w.v, "200 OK", "video/mp4", Data(body), "X-Angle: \(angleTurn)\r\nX-Next: \(sound ? next : -next)\r\nX-Base: \(base)\r\nX-Split: \(first)\r\nX-Seconds: \(Double(pictures.count) / Double(quality.fps))\r\nX-Codecs: \(FMP4.codecs(sps: f.sps, audio: sound))\r\n")
             return true
         }
@@ -552,18 +668,50 @@ final class BrowserSession: CastSession {
             if !viewers.isEmpty { logLine("Mac sound, last 10 s: " + (peak < 10 ? "silent" : String(format: "peak %.0f dB", 20 * log10(Double(peak) / 32768)))) }
             peak = 0; levelBytes = 0
         }
-        if pcm.count > 400_000 { pcm = Data(pcm.suffix(192_000)) }     // keep at least 1 s
+        if pcm.count > 1_000_000 { pcm = Data(pcm.suffix(600_000)) }     // keep at least 3 s
         serveSound()
     }
 
-    /// Plain sound for the simple mode, about 100 ms at a time.
+    /// Sound apart from the video, about 100 ms at a time. After a pause in the network the viewer gets what it missed, in light pieces of
+    /// up to half a second, so that it catches up quickly. It decides itself what is still worth playing.
     private func serveSound() {
         waitingSound.removeAll { w in
-            let piece = 19_200
-            let from = w.from <= 0 || w.from > pcmEnd || pcmEnd - w.from > 150_000 ? max(pcmEnd - piece, pcmEnd - pcm.count) : w.from
+            let piece = 19_200, most = 480_000
+            var from = w.from
+            if from <= 0 || from > pcmEnd { from = max(pcmEnd - piece, pcmEnd - pcm.count) }
+            else if pcmEnd - from > most { from = pcmEnd - most }
             guard pcmEnd - from >= piece else { return false }
-            reply(w.v, "200 OK", "application/octet-stream", Data(pcm.suffix(pcmEnd - from)), "X-Next: \(pcmEnd)\r\nX-Film: \(pcmFilm)\r\n")
+            let stop = min(pcmEnd, from + 96_000), light = w.light || w.can && pcmEnd - from > 76_800
+            let part = Data(pcm.suffix(pcmEnd - from).prefix(stop - from))
+            reply(w.v, "200 OK", "application/octet-stream", light ? LightSound.pack(part) : part,
+                  "X-Light: \(light ? 1 : 0)\r\nX-Room: \(health[w.ip]?.roomy ?? true ? 1 : 0)\r\nX-Next: \(stop)\r\nX-Film: \(pcmFilm - Double(pcmEnd - stop) / 192_000)\r\n")
+            soundSent[w.ip] = ProcessInfo.processInfo.systemUptime
             return true
+        }
+    }
+
+    /// Sound comes first: while a piece of it is held up in the network, pictures wait so that they do not slow it down more.
+    private func soundIsLate(_ ip: String, _ most: Double) -> Bool {
+        guard let at = soundSent[ip] else { return false }
+        let t = ProcessInfo.processInfo.systemUptime - at
+        return t > 0.25 && t < most
+    }
+
+    /// How much of the time the connection needs just to keep up with the video, from when each piece went out and the next was asked for.
+    private func pieceLanded(_ ip: String) {
+        guard var p = pieces[ip], p.at > 0 else { return }
+        let t = max(0.001, ProcessInfo.processInfo.systemUptime - p.at)
+        p.at = 0; p.count += 1
+        p.load = p.load * 0.8 + min(3, t / max(0.03, p.seconds)) * 0.2
+        p.sum = (p.sum.bytes * 0.8 + Double(p.bytes), p.sum.time * 0.8 + t)
+        pieces[ip] = p
+        health[ip, default: Health()].load = p.load
+        if p.count >= 8, p.load > 0.85 {
+            let kbps = p.sum.bytes * 8 / 1000 / p.sum.time
+            pieces[ip] = nil
+            logLine(String(format: "Smooth video: the connection barely keeps up, %.1f Mbps", kbps / 1000))
+            health[ip, default: Health()].overloaded(kbps: kbps)
+            adapt()
         }
     }
 
@@ -679,7 +827,8 @@ final class BrowserSession: CastSession {
         guard !l.busy, let pb = screen else { return }
         let onWay = l.flying.reduce(0) { $0 + $1.bytes }
         // Never queue much: whatever waits in the network is already old.
-        guard l.flying.count < 4, onWay < 24_000 || (l.flying.count < 2 && Double(onWay) < l.rate * 0.05) else { return }
+        if soundIsLate(l.ip, 1.5) { return }
+        guard l.flying.count < 4, onWay < (lightFor.contains(l.ip) ? 10_000 : 24_000) || (l.flying.count < 2 && Double(onWay) < l.rate * 0.05) else { return }
         var marks = l.dirty, sharp = true, scale = 1.0, grade = 0.85, whole = false
         let count = marks.reduce(0) { $0 + ($1 ? 1 : 0) }
         var calm: [Bool] = [], text: [Bool] = []
@@ -822,6 +971,21 @@ final class BrowserSession: CastSession {
     }
 }
 
+private func pairPage(_ title: String, _ text: String, _ more: String) -> Data {
+    Data("""
+    <!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TellyBeam</title>
+    <style>html{font-size:5.2083vw;-webkit-text-size-adjust:100%}@media(min-aspect-ratio:16/9){html{font-size:9.259vh}}@media(max-aspect-ratio:1/1){html{font-size:12.5vw}}body{margin:0;background:#0b0d14;color:#d5d7de;font:.36rem/1.45 sans-serif;text-align:center;padding:22vh 8% 0}h1{font-size:1.1rem;line-height:1.2;color:#fff;margin:0 0 .2rem}p{margin:0 0 .4rem}button{font:inherit;color:#111;background:#fff;border:0;border-radius:.16rem;padding:.16rem .5rem;outline:none;box-shadow:0 0 0 .05rem #0a84ff}</style></head>
+    <body><h1>\(title)</h1><p id="p">\(text)</p>\(more)</body></html>
+    """.utf8)
+}
+private let pairWait = """
+<script>
+var n=0;function ask(){var x=new XMLHttpRequest();x.open('GET','/pair/state?'+Date.now());x.timeout=5000;x.onerror=x.ontimeout=function(){setTimeout(ask,2000)};
+x.onload=function(){var s='';try{s=JSON.parse(x.responseText).s}catch(e){}if(s==='yes')return location.replace('/');if(s==='no'||s==='gone')return location.replace('/pair');setTimeout(ask,1200)};x.send()}
+setTimeout(ask,1200);
+</script>
+"""
+
 private let codePage = """
 <!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TellyBeam</title>
 <style>html{font-size:5.2083vw;-webkit-text-size-adjust:100%}@media(min-aspect-ratio:16/9){html{font-size:9.259vh}}@media(max-aspect-ratio:1/1){html{font-size:12.5vw}}body{margin:0;background:#111;color:#eee;font:.38rem sans-serif;text-align:center;padding-top:18vh}input,button{font-size:.52rem;padding:.14rem;margin:.06rem;width:2.6rem;box-sizing:border-box;text-align:center;border-radius:.14rem;border:.04rem solid #888}:focus{outline:.06rem solid #3b9cff}</style></head>
@@ -929,11 +1093,12 @@ function reload(){try{if(Date.now()-(+sessionStorage.getItem('re')||0)<60000)ret
 var ac=window.applicationCache;
 if(ac)ac.addEventListener('updateready',function(){try{ac.swapCache()}catch(e){}reload()});
 function fresh(o){if(o.v===VER)return;if(ac&&ac.status!==0)try{ac.update();return}catch(e){}reload()}
-function lost(o,code){if(code===404)reload();
+// The Mac does not know this device, or has disconnected it: go and ask.
+function lost(o,code){if(code===403){picRun++;gen++;quiet();if(stop)stop();location.href='/pair';return}if(code===404)reload();
  if(!off){seatClose();choosing=false;found=[];msel=0;off=true;gen++;picRun++;quiet();if(stop)stop();hush(true);if(state0!=='new')state0='lost'}
  var a=['Not connected to the Mac','On the Mac, open TellyBeam and click Start Casting.','Check that the Mac is awake and on the same network as this TV.','If TellyBeam shows a different address, open that one here.'];
  if(o)a=['Waiting for the Mac\\'s picture','The Mac is connected but is not sending a picture yet.','Wake the Mac\\'s screen, or stop and start casting again.',''];
- else if(code===404||code===403)a=['Casting was restarted','TellyBeam now uses another address or code.','Open the address it shows on the Mac.',''];
+ else if(code===404)a=['Casting was restarted','TellyBeam now uses another address or code.','Open the address it shows on the Mac.',''];
  if(choosing)return;
  el('oh').textContent=a[0];el('o1').textContent=a[1];el('o2').textContent=a[2];el('o3').textContent=a[3];el('o').style.display='block';if(!o){seek();seekKnown()}macList();fitOff()}
 function back(){off=false;clearTimeout(goTimer);seeking=0;if(choosing)macList();else{el('ol').innerHTML='';el('o').style.display='none'}begin(last)}
@@ -968,6 +1133,8 @@ var glide=0,joinT=0,ear=null,eye=null,eyeOff=null,flow=null,early=null,drawn=0;
 function wall(){return (window.performance&&performance.now?performance.now():Date.now())/1000}
 function seen(){var f=eye?eye():null;if(f===null)return eyeOff=null;var o=f-wall();eyeOff=eyeOff===null||Math.abs(o-eyeOff)>0.12?o:eyeOff+(o-eyeOff)*0.1;return eyeOff+wall()}
 function following(){return auto&&!simple&&!!eye}
+// The video on top is loading or waiting: the sound goes on as it was, instead of running ahead and having to come back.
+function resting(){return auto&&!simple&&top0==='v'&&(v.paused||seen()===null)}
 function mute(){v.muted=!soundOn||(auto&&(top0!=='v'||!!ctx||!!tele))}
 function onTop(){if(!auto||simple||top0==='v'||glide)return;if(!ear)return swap(0);glide=wall();early=null;clearInterval(joinT);var lost=0;
  joinT=setInterval(function(){if(!glide||!auto||simple)return clearInterval(joinT);
@@ -1004,36 +1171,57 @@ function sound(){quiet();var run=soundRun,AC=window.AudioContext||window.webkitA
  var step='open';try{ctx=new AC();step='gain';gain=ctx.createGain();gain.gain.value=soundOn?1:0;step='connect';gain.connect(ctx.destination)}
  catch(e){note('Web Audio '+e.name+' at '+step+': '+e.message);audioFails++;quiet();run=soundRun;setTimeout(function(){if((simple||auto)&&run===soundRun)sound()},800);return}
  var pos=0,at=0,gaps=0,lead=0.15,played=0,told=0,lastT=-1,movedAt=Date.now(),me=ctx;
+ // light: a quarter of the data, for slow connections. It starts that way, and goes back to it at the first sign of trouble.
+ // lead: how much sound is kept in hand. It grows when the network is uneven and shrinks again when it has been calm.
+ var light=true,calmAt=Date.now(),calmFor=20000,wentUp=0,rest0=0,jumpAt=0,ended=false,rise=false,slow=false,roomy=false,fails=0,leadAt=Date.now();
+ function rough(){var w=Date.now();calmAt=leadAt=w;if(!light){light=true;calmFor=w-wentUp<120000?Math.min(calmFor*3,960000):60000;note('sound: light')}}
  // Start over with a new player: some TVs stop theirs for good after a pause in the sound.
  function again(why,ms){if(run!==soundRun)return;note('sound restart: '+why);soundRun++;ear=null;setTimeout(function(){if((simple||auto)&&run+1===soundRun)sound()},ms)}
  var reel=Reel(),film=0,segs=[],fast=false,fix=false,late=me.outputLatency||me.baseLatency||0;
  function filmOf(n){return film-(reel.end-n)/48000}
  function hears(){var t=me.currentTime-late,i;for(i=segs.length-1;i>=0;i--){var g=segs[i];if(t>=g.at)return t<g.at+g.len+0.02?g.a+(g.b-g.a)*(t-g.at)/g.len:null}return null}
  var beat=setInterval(function(){if(run!==soundRun)return clearInterval(beat);pump()},60);
- function ask(){if(run!==soundRun)return;var x=new XMLHttpRequest();x.open('GET',base+'/pcm?'+pos+'&'+Date.now());x.responseType='arraybuffer';x.timeout=8000;
-  x.onerror=x.ontimeout=function(){again('no reply',1500)};
+ function ask(){if(run!==soundRun)return;var x=new XMLHttpRequest();x.open('GET',base+'/pcm?'+pos+'&z='+(light?1:0)+'&'+Date.now());x.responseType='arraybuffer';x.timeout=8000;
+  x.onerror=x.ontimeout=function(){if(run!==soundRun)return;rough();if(++fails>3)again('no reply',1500);else setTimeout(ask,300)};
   x.onload=function(){if(run!==soundRun)return;if(x.status!==200)return again('http '+x.status,x.status===404?10000:1500);
-   pos=+x.getResponseHeader('X-Next');var xf=+x.getResponseHeader('X-Film');try{play(new Int16Array(x.response),xf)}catch(e){return again(e.name+' '+e.message,1500)}setTimeout(ask,0)};x.send()}
+   fails=0;pos=+x.getResponseHeader('X-Next');var xf=+x.getResponseHeader('X-Film');roomy=x.getResponseHeader('X-Room')==='1';try{play(x.getResponseHeader('X-Light')==='1'?unpack(x.response):new Int16Array(x.response),xf)}catch(e){return again(e.name+' '+e.message,1500)}setTimeout(ask,0)};x.send()}
  function play(d,xf){var f=d.length>>1,now=me.currentTime,w=Date.now();if(now!==lastT){lastT=now;movedAt=w}
   if(me.state==='suspended'){movedAt=w;return}if(!f)return;
   if(w-movedAt>2500)return again('player stopped at '+now.toFixed(1)+'s, '+me.state,100);
+  var left=(reel.end-reel.at)/48000+Math.max(0,at-now);
+  if(played&&(left<0.06||f>16800)){rough();if(left<0.06&&lead<0.8)lead+=0.05}
+  else{if(!roomy)calmAt=w;if(light&&w-calmAt>calmFor){light=false;wentUp=calmAt=w;note('sound: full')}if(w-leadAt>60000&&lead>0.15){leadAt=w;lead-=0.05}}
   reel.put(d,pos/4-f);film=xf;pump()}
  // Hand over the next 0.35 s only, so a change of speed is heard soon.
  function pump(){if(me.state==='suspended'||!reel.end)return;var now=me.currentTime,F=2400,l,r,stock,off,b,want,p0,jump;
   while(at-now<0.35){stock=(reel.end-reel.at)/48000+Math.max(0,at-now);want=lead+0.1+Math.max(0,sync)/1000;
-   if(at<now+0.02){if(at&&stock<0.05)return;if(at){gaps++;if(lead<0.4)lead+=0.05}at=now+(following()?0.05:lead+Math.max(0,sync)/1000)}
+   if(at<now+0.02){if(at&&stock<0.05)return;if(at){gaps++;rough();if(lead<0.8)lead=Math.min(0.8,lead+0.15);note('sound short, '+gaps+' gaps, keeps '+lead.toFixed(2)+'s');want=lead+0.1+Math.max(0,sync)/1000}
+    at=now+(following()?0.05:Math.max(0.03,want-stock));rise=!!played;ended=false}
    // off: how far the sound is ahead of where it should be, in seconds. Ahead is stretched, behind is shortened, the pitch stays.
-   jump=false;var f=following()?seen():null;
-   if(f!==null){off=filmOf(reel.at)-(f+at-now+late-sync/1000);if(Math.abs(off)>(glide?0.015:0.035))fix=true;else if(Math.abs(off)<0.012)fix=false;if(!fix)off=0;jump=Math.abs(off)>1.4}
-   else{if(stock>want+0.25)fast=true;else if(stock<want+0.05)fast=false;off=fast?want-stock:0;jump=off<-2}
-   b=me.createBuffer(2,F,48000);l=b.getChannelData(0);r=b.getChannelData(1);p0=reel.at;
-   if(!reel.take(l,r,F,Math.round(off*48000),jump))break;if(jump)note('sound jumped '+off.toFixed(2)+'s');
-   var o=me.createBufferSource();o.buffer=b;o.connect(gain);o.start(at);segs.push({at:at,len:F/48000,a:filmOf(p0),b:filmOf(reel.at)});if(segs.length>60)segs.shift();ear=hears;
+   jump=false;var w1=Date.now(),still=resting(),f=following()&&!still?seen():null,pause=0,ease=0.15;if(!still)rest0=0;else if(!rest0)rest0=w1;
+   if(still&&w1-rest0<10000)off=0;
+   else if(f!==null){off=filmOf(reel.at)-(f+at-now+late-sync/1000);if(Math.abs(off)>(glide?0.015:0.035))fix=true;else if(Math.abs(off)<0.012)fix=false;if(!fix)off=0;jump=Math.abs(off)>1.4;if(!glide)ease=0.08}
+   else{if(stock>want+0.25)fast=true;else if(stock<want+0.05)fast=false;if(stock<want-0.2)slow=true;else if(stock>want-0.05)slow=false;off=fast||slow?want-stock:0;jump=off<-1}
+   if(jump&&w1-jumpAt<3000)jump=false;
+   // The sound to go back to may be gone after a pause in the network. Then wait for the picture in silence: repeating what is left stutters.
+   if(jump&&off>0&&(reel.at-reel.from)/48000<off){pause=Math.min(3,off);jump=false;off=0}
+   b=me.createBuffer(2,F,48000);l=b.getChannelData(0);r=b.getChannelData(1);p0=reel.at;var n=F;
+   if(!reel.take(l,r,F,Math.round(off*48000),jump,ease)){if(ended||at-now>0.1)break;n=reel.last(l,r,F);if(!n)break;ended=true}
+   if(jump||pause){jumpAt=w1;note(pause?'sound waits '+pause.toFixed(2)+'s':'sound jumped '+off.toFixed(2)+'s')}
+   if(rise){rise=false;for(var i=0;i<480;i++){l[i]*=i/480;r[i]*=i/480}}
+   if(pause)for(var i=0;i<480;i++){l[F-1-i]*=i/480;r[F-1-i]*=i/480}
+   var o=me.createBufferSource();o.buffer=b;o.connect(gain);o.start(at);segs.push({at:at,len:n/48000,a:filmOf(p0),b:filmOf(reel.at)});if(segs.length>60)segs.shift();ear=hears;
    if(!heard&&!played){var tn=turnNo;setTimeout(function(){if(tn===turnNo){heard=true;settle()}},Math.max(0,(at-now)*1000))}
-   at+=F/48000;played+=F/48000}
-  stock=(reel.end-reel.at)/48000+at-now;soundLag=soundLag*0.95+stock*0.05;W0.snd='Web Audio, '+stock.toFixed(2)+' s behind, '+gaps+' gaps';
-  var w=Date.now();if(w-told>10000){told=w;note('sound playing, rate '+me.sampleRate+' played '+played.toFixed(1)+'s ahead '+stock.toFixed(2)+'s gaps '+gaps+(soundOn?'':' (off)'))}}
+   at+=n/48000;played+=n/48000;if(ended){rise=true;break}if(pause){at+=pause;rise=true}}
+  stock=(reel.end-reel.at)/48000+at-now;soundLag=soundLag*0.95+stock*0.05;W0.snd='Web Audio'+(light?', light':'')+', '+stock.toFixed(2)+' s behind, '+gaps+' gaps';
+  var w=Date.now();if(w-told>10000){told=w;note('sound playing, rate '+me.sampleRate+' played '+played.toFixed(1)+'s ahead '+stock.toFixed(2)+'s gaps '+gaps+(light?' light':'')+(soundOn?'':' (off)'))}}
  ask()}
+// The light sound: 4 bits a sample, see Sources/LightSound.swift.
+var ST=[7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767],MV=[-1,-1,-1,-1,2,4,6,8];
+function unpack(b){var u=new Uint8Array(b),n=Math.max(0,u.length-8),o=new Int16Array(2*n),c,i,g,a,k,s,m;
+ for(c=0;c<2;c++){g=(u[4*c]|u[4*c+1]<<8)<<16>>16;a=u[4*c+2];
+  for(i=0;i<n;i++){k=c?u[8+i]>>4:u[8+i]&15;s=ST[a];m=s>>3;if(k&4)m+=s;if(k&2)m+=s>>1;if(k&1)m+=s>>2;g=k&8?g-m:g+m;if(g>32767)g=32767;else if(g<-32768)g=-32768;a+=MV[k&7];if(a<0)a=0;else if(a>88)a=88;o[2*i+c]=g}}
+ return o}
 // The last seconds of sound. It can be played a little slower or faster at the same pitch, by repeating or leaving out
 // single waves (5 to 25 ms) where the sound matches itself best.
 function Reel(){var N=288000,A=new Float32Array(N),B=new Float32Array(N),X=480,me={from:0,end:0,at:0},credit=0;
@@ -1044,9 +1232,11 @@ function Reel(){var N=288000,A=new Float32Array(N),B=new Float32Array(N),X=480,m
  me.put=function(d,n0){var f=d.length>>1,i,k;if(n0!==me.end){me.from=me.end=me.at=n0;credit=0}
   for(i=0;i<f;i++){k=(n0+i)%N;A[k]=d[2*i]/32768;B[k]=d[2*i+1]/32768}me.end=n0+f;me.from=Math.max(me.from,me.end-N)};
  // Fills l and r with F frames. off: frames ahead (above 0, repeat some) or behind (below 0, leave some out).
- me.take=function(l,r,F,off,jump){var p=me.at,L=0,i,a,b,w,dir=off>0?1:-1;if(p<me.from)p=me.at=me.from;if(p+F>me.end)return false;
+ // The very end of what there is, fading out, so that running dry does not click.
+ me.last=function(l,r,F){var n=Math.min(F,me.end-me.at),q=Math.min(n,960),i,k,g;for(i=0;i<n;i++){k=(me.at+i)%N;g=Math.min(1,(n-i)/q);l[i]=A[k]*g;r[i]=B[k]*g}me.at+=n;return n};
+ me.take=function(l,r,F,off,jump,ease){var p=me.at,L=0,i,a,b,w,dir=off>0?1:-1;if(p<me.from)p=me.at=me.from;if(p+F>me.end)return false;
   if(jump)L=Math.max(p+F+X-me.end,Math.min(p-me.from,off));
-  else if(off){credit=Math.min(1800,credit+F*0.15);var most=Math.min(1200,credit,Math.abs(off)*1.1)|0;
+  else if(off){credit=Math.min(1800,credit+F*ease);var most=Math.min(1200,credit,Math.abs(off)*1.1)|0;
    if(credit>=600||most<credit)if(most>=240&&(dir>0?p-most>=me.from:p+most+F+X<=me.end)){L=dir*pick(p,dir,most);credit-=Math.abs(L)}}
   else credit=0;
   for(i=0;i<F;i++){b=(p+i-L)%N;if(L&&i<X){a=(p+i)%N;w=i/X;l[i]=A[a]*(1-w)+A[b]*w;r[i]=B[a]*(1-w)+B[b]*w}else{l[i]=A[b];r[i]=B[b]}}
@@ -1314,9 +1504,9 @@ function video(){
    if(started&&lag>Math.max(W.max,hold+1.5)+extra&&d-born>8000){note('catching up from '+lag.toFixed(1)+'s');return video()}
    if(!started&&!v.seeking&&z-a>=hold&&d-seekAt>2500&&c<a-(d-moveAt>2000?0:0.05)){seekAt=d;seeks++;v.currentTime=Math.max(a,z-hold)}
    // Ran dry: pause until there is a reserve again, and keep a slightly bigger one from now on.
-   if(started&&!v.paused&&lag<0.04){v.pause();waits++;calmAt=d;waitN=d-waitAt>60000?1:waitN+1;if(waitN===1)waitAt=d;if(waitN===2)banner('wait','wifi','Waiting for the network','The video pauses briefly to catch up.',4000,1);if(extra<1.2)extra+=0.2}
+   if(started&&!v.paused&&lag<0.04){v.pause();waits++;calmAt=d;if(d-reportAt>3000)reportAt=d-10000;waitN=d-waitAt>60000?1:waitN+1;if(waitN===1)waitAt=d;if(waitN===2)banner('wait','wifi','Waiting for the network','The video pauses briefly to catch up.',4000,1);if(extra<1.2)extra+=0.2}
    if(extra>0&&d-calmAt>60000){calmAt=d;extra=Math.max(0,extra-0.2)}
-   if(started&&!v.paused){var rate=lag>hold+0.6?1.05:1;if(v.playbackRate!==rate)try{v.playbackRate=rate}catch(e){}}
+   if(started&&!v.paused){var rate=lag>hold+0.6?1.05:1;if(auto&&(ctx||tele)&&lag>hold+0.4)rate=1.1;if(v.playbackRate!==rate)try{v.playbackRate=rate}catch(e){}}
    if(!saved&&started&&d-born>20000){saved=true;hiccups=0;try{localStorage.setItem('way3',way);if(way)localStorage.setItem('way3At',Date.now())}catch(e){}}
    if(v.paused&&c>=a-0.05&&lag>=hold){var p=v.play();if(p&&p['catch'])p['catch'](function(){})}
    if(!started&&!v.paused&&!v.seeking&&v.readyState>2){started=true;reportC=c;reportAt=d-7000;note('playing way '+way+' '+v.videoWidth+'x'+v.videoHeight+(W.a?'':' without sound'));onTop();live();var vh=v.videoHeight,dd=Date.now();

@@ -24,7 +24,7 @@ enum Target: Hashable, Identifiable {
         switch self {
         case .dlna(let r): DLNASession(r, s)
         case .miracast(_, let e): MiracastSession(e, s)
-        case .browser: BrowserSession(s)
+        case .browser: BrowserSession(s, trust: s.ownTrust ? Trust(nil) : .shared)
         }
     }
 }
@@ -51,10 +51,22 @@ func miracastEndpoint(_ host: String) -> NWEndpoint { .hostPort(host: NWEndpoint
     @Published var pageCode = UserDefaults.standard.object(forKey: "pageCode") as? Bool ?? true {
         didSet { UserDefaults.standard.set(pageCode, forKey: "pageCode") }
     }
+    // Who may watch
+    @Published var asks: [Ask] = []
+    @Published var guests: [BrowserSession.Guest] = []
+    @Published var devices = Trust.shared.devices
+    func answer(_ a: Ask, allow: Bool, forGood: Bool = true) { asks.removeAll { $0.id == a.id }; (session as? BrowserSession)?.answer(a.id, allow: allow, forGood: forGood) }
+    func cut(_ id: String) { (session as? BrowserSession)?.cut(id) }
+    func uncut(_ id: String) { (session as? BrowserSession)?.uncut(id) }
+    func forget(_ id: String) {
+        if let b = session as? BrowserSession { b.forget(id) } else { Trust.shared.remove(id) }
+        devices.removeAll { $0.id == id }
+    }
     @Published var angle = ViewingAngle.saved {
         didSet { guard angle != oldValue else { return }; ViewingAngle.saved = angle; (session as? BrowserSession)?.setAngle(angle) }
     }
     @Published var angleOpen = false
+    @Published var devicesOpen = false
     @Published var angleWork = ""
     @Published var matching = false
     func matchSeat() { matching = true; (session as? BrowserSession)?.askSeat() }
@@ -152,6 +164,8 @@ func miracastEndpoint(_ host: String) -> NWEndpoint { .hostPort(host: NWEndpoint
                 (ses as? BrowserSession)?.onSeat = { a in Task { @MainActor in self.matching = false; self.angle = a } }
                 (ses as? BrowserSession)?.onAngleWork = { t in Task { @MainActor in self.angleWork = t } }
                 (ses as? BrowserSession)?.onStatus = { t in Task { @MainActor in self.viewer = t; self.updateMute() } }
+                (ses as? BrowserSession)?.onAsks = { a in Task { @MainActor in self.asks = a } }
+                (ses as? BrowserSession)?.onGuests = { g in Task { @MainActor in self.guests = g; self.devices = Trust.shared.devices } }
                 ses.onEnded = { why in Task { @MainActor in
                     guard self.session === ses, case .casting = self.state else { return }
                     await self.teardown(); self.message = why
@@ -181,9 +195,10 @@ func miracastEndpoint(_ host: String) -> NWEndpoint { .hostPort(host: NWEndpoint
     private func teardown() async {
         let s = session
         session = nil
-        viewer = ""; pageURL = ""
+        viewer = ""; pageURL = ""; asks = []; guests = []
         MacSound.restore()
         await s?.stop()
+        asks = []; guests = []; devices = Trust.shared.devices
         extra = nil      // macOS moves its windows back to the Mac
         if let a = activity { ProcessInfo.processInfo.endActivity(a); activity = nil }
         state = .idle
@@ -215,12 +230,12 @@ struct ContentView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            if let u = up.ready, m.state == .idle {
+            if let u = up.found, m.state == .idle {
                 card {
                     HStack {
-                        Label("TellyBeam \(u.version) is ready", systemImage: "arrow.down.circle.fill")
+                        Label("TellyBeam \(u.version) is available", systemImage: "arrow.down.circle.fill")
                         Spacer()
-                        Button("Install…") { up.ask() }.disabled(up.busy)
+                        Button("Get It…") { up.openPage() }.help("Opens the download page on GitHub")
                     }
                 }
             }
@@ -273,12 +288,13 @@ struct ContentView: View {
                 Divider()
                 row("Require a code to watch", $m.pageCode)
                 if !m.pageCode {
-                    Label("Anyone on this network can watch while you cast.", systemImage: "eye")
+                    Label("Any device on this network can ask to watch. You still allow each new one here.", systemImage: "eye")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
             Button { m.cast(.browser) } label: { Text("Start Casting").fontWeight(.semibold).frame(maxWidth: .infinity) }
                 .controlSize(.extraLarge).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+            if !m.devices.isEmpty { DisclosureGroup("Trusted Devices", isExpanded: $m.devicesOpen) { trusted.padding(.top, 8) } }
             DisclosureGroup("Other Ways to Cast", isExpanded: $m.others) { direct.padding(.top, 8) }
         }
     }
@@ -291,6 +307,56 @@ struct ContentView: View {
 
     private func row(_ title: String, _ on: Binding<Bool>) -> some View {
         Toggle(isOn: on) { Text(title).frame(maxWidth: .infinity, alignment: .leading) }.toggleStyle(.switch).controlSize(.small)
+    }
+
+    private var trusted: some View {
+        card {
+            ForEach(m.devices) { d in
+                if d.id != m.devices.first?.id { Divider() }
+                HStack {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(d.name)
+                        Text("Last connected \(d.seen.formatted(.relative(presentation: .named)))").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Remove") { m.forget(d.id) }.controlSize(.small).help("It has to ask again before it can watch").accessibilityLabel("Remove \(d.name)")
+                }
+            }
+        }
+    }
+
+    private func asking(_ a: Ask) -> some View {
+        card {
+            Label("\(a.name) wants to watch this Mac", systemImage: "hand.raised.fill").font(.headline).fixedSize(horizontal: false, vertical: true)
+            Text("Allow it only if your TV shows **\(a.number)**. Address \(a.ip).").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Don't Allow") { m.answer(a, allow: false) }
+                Spacer()
+                Button("Allow Once") { m.answer(a, allow: true, forGood: false) }.help("Until you stop casting")
+                Button("Allow") { m.answer(a, allow: true) }.buttonStyle(.borderedProminent)
+            }
+        }
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.tint, lineWidth: 2))
+    }
+
+    private var guests: some View {
+        card {
+            Text("Devices").font(.headline)
+            ForEach(m.guests) { g in
+                Divider()
+                HStack(spacing: 10) {
+                    Image(systemName: g.connected ? "checkmark.circle.fill" : g.cut ? "nosign" : "circle").foregroundStyle(g.connected ? AnyShapeStyle(.green) : AnyShapeStyle(.secondary)).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(g.name)
+                        Text((g.connected ? "Connected, \(g.ip)" : g.cut ? "Disconnected by you" : "Not connected") + (g.once ? ", this time only" : "")).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if g.connected { Button("Disconnect") { m.cut(g.id) }.controlSize(.small).accessibilityLabel("Disconnect \(g.name)") }
+                    else if g.cut { Button("Allow Again") { m.uncut(g.id) }.controlSize(.small).accessibilityLabel("Allow \(g.name) again") }
+                    Button("Remove") { m.forget(g.id) }.controlSize(.small).help("It has to ask again before it can watch").accessibilityLabel("Remove \(g.name)")
+                }
+            }
+        }
     }
 
     private var direct: some View {
@@ -343,6 +409,7 @@ struct ContentView: View {
     private var page: some View {
         let on = !m.viewer.isEmpty
         return VStack(alignment: .leading, spacing: 18) {
+            ForEach(m.asks) { asking($0) }
             HStack(spacing: 12) {
                 Image(systemName: on ? "tv.fill" : "tv").font(.title2).foregroundStyle(on ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary))
                     .frame(width: 52, height: 52)
@@ -380,6 +447,7 @@ struct ContentView: View {
                 if m.extend { tip("macwindow.on.rectangle", "Drag windows past the right edge of this Mac's screen.") }
                 if !m.sound { tip("speaker.slash", "Sound stays on this Mac. To play it on the TV, stop casting and turn it on.") }
             }
+            if !m.guests.isEmpty { guests }
             if m.sound { card { row("Mute this Mac meanwhile", $m.quietMac) } }
             if on { DisclosureGroup("Viewing Angle", isExpanded: $m.angleOpen) { angle.padding(.top, 8) } }
             Button { Task { await m.stop() } } label: { Text("Stop Casting").frame(maxWidth: .infinity) }.controlSize(.extraLarge)
@@ -495,6 +563,10 @@ private struct ModeCard: View {
         }.store(in: &watching)
         // A problem must not go unseen when the window is closed.
         model.$message.filter { !$0.isEmpty }.receive(on: RunLoop.main).sink { [weak self] _ in MainActor.assumeIsolated { self?.showWindow(nil) } }.store(in: &watching)
+        // A device asks: show it at once, but without taking the keyboard, so that nobody allows it by accident while typing.
+        model.$asks.map { $0.map(\.id) }.removeDuplicates().filter { !$0.isEmpty }.receive(on: RunLoop.main).sink { [weak self] _ in
+            MainActor.assumeIsolated { self?.window.orderFrontRegardless(); NSApp.requestUserAttention(.criticalRequest) }
+        }.store(in: &watching)
         showWindow(nil)
         model.launch()
         updater.start()
@@ -588,6 +660,8 @@ private struct ModeCard: View {
         // the menu bar icon's menu
         let line = switch model.state { case .idle: "Not casting"; case .connecting: "Starting…"; case .casting: model.viewer.isEmpty ? "Waiting for the TV" : model.viewer }
         menu.addItem(withTitle: line, action: nil, keyEquivalent: "")
+        if !model.asks.isEmpty { menu.addItem(own("A New Device Wants to Watch…", #selector(showWindow(_:)))) }
+        for g in model.guests where g.connected { menu.addItem(own("Disconnect \(g.name)", #selector(cutDevice(_:)), tag: g.id)) }
         menu.addItem(.separator())
         castItems(keys: false).forEach { menu.addItem($0) }
         menu.addItem(.separator())
@@ -596,7 +670,7 @@ private struct ModeCard: View {
             items.forEach { sub.addItem($0) }; top.submenu = sub; menu.addItem(top)
         }
         menu.addItem(.separator())
-        if updater.ready != nil { menu.addItem(own("", #selector(checkUpdates(_:)))) }
+        if updater.found != nil { menu.addItem(own("", #selector(checkUpdates(_:)))) }
         let open = menu.addItem(withTitle: "Open TellyBeam", action: #selector(showWindow(_:)), keyEquivalent: ""); open.target = self
         menu.addItem(withTitle: "Quit TellyBeam", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
     }
@@ -607,7 +681,7 @@ private struct ModeCard: View {
         if i.action == #selector(startSecond(_:)) { i.state = model.state != .idle && model.extend ? .on : .off }
         let tag = i.representedObject as? String
         switch i.action {
-        case #selector(checkUpdates(_:)): i.title = updater.ready.map { "Install TellyBeam \($0.version)…" } ?? "Check for Updates…"
+        case #selector(checkUpdates(_:)): i.title = updater.found.map { "Get TellyBeam \($0.version)…" } ?? "Check for Updates…"
         case #selector(toggleUpdates(_:)): i.state = updater.automatic ? .on : .off
         case #selector(toggleSound(_:)): i.state = model.sound ? .on : .off
         case #selector(toggleQuiet(_:)): i.state = model.quietMac ? .on : .off
@@ -632,7 +706,7 @@ private struct ModeCard: View {
         }
     }
 
-    @objc func checkUpdates(_ s: Any?) { updater.check(byHand: true) }
+    @objc func checkUpdates(_ s: Any?) { if updater.found != nil { updater.openPage() } else { updater.check(byHand: true) } }
     @objc func toggleUpdates(_ s: Any?) { updater.automatic.toggle() }
     @objc func toggleSound(_ s: Any?) { model.sound.toggle() }
     @objc func toggleQuiet(_ s: Any?) { model.quietMac.toggle() }
@@ -652,6 +726,7 @@ private struct ModeCard: View {
     @objc func showAbout(_ s: Any?) { About.show() }
     @objc func startCopy(_ s: Any?) { model.extend = false; model.cast(.browser) }
     @objc func startSecond(_ s: Any?) { model.extend = true; model.cast(.browser) }
+    @objc func cutDevice(_ s: Any?) { model.cut(tag(s)) }
     @objc func stopCast(_ s: Any?) { Task { await model.stop() } }
     @objc func copyAddress(_ s: Any?) { model.copyAddress() }
     @objc func showWindow(_ s: Any?) { window.makeKeyAndOrderFront(nil); NSApp.activate() }
@@ -668,6 +743,7 @@ private struct ModeCard: View {
 // MARK: command line: --discover | --dlna <ip or description URL> | --miracast <ip> | --browser [--extend] [--no-code] [--test-pattern] [--no-audio] [--seconds N]
 
 func commandLine(_ args: [String]) async -> Int32 {
+    var once: Set<String> = []
     func value(_ k: String) -> String? { args.firstIndex(of: k).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
     do {
         if args.contains("--discover") {
@@ -695,7 +771,12 @@ func commandLine(_ args: [String]) async -> Int32 {
         let extra = args.contains("--extend") ? try await ExtraScreen.add() : nil
         if let extra { s.displayID = extra.displayID; s.extended = true }
         defer { withExtendedLifetime(extra) {} }
-        let ses = target.session(s)
+        s.ownTrust = true           // the command line never touches the devices allowed in the app
+        let ses = target.session(s), web = ses as? BrowserSession
+        // For the checks, there is nobody to click: --answer yes|once|no
+        web?.onAsks = { [weak web] l in for a in l { logLine("ASK \(a.number) \(a.name)"); if let w = value("--answer") { web?.answer(a.id, allow: w != "no", forGood: w == "yes") } } }
+        web?.onGuests = { g in logLine("GUESTS " + g.map { "\($0.name)=\($0.connected ? "on" : $0.cut ? "cut" : "off")\($0.once ? " once" : "")" }.joined(separator: ", "));
+            for (flag, act) in [("--cut", web?.cut), ("--forget", web?.forget)] { if let t = value(flag).flatMap(Double.init), let d = g.first(where: \.connected), once.insert(flag).inserted { Task { try await Task.sleep(nanoseconds: UInt64(t * 1e9)); act?(d.id) } } } }
         ses.onEnded = { logLine("Ended: \($0)"); exit(3) }
         do { try await ses.start() } catch { await ses.stop(); throw error }
         logLine("CASTING to \(target.name) \((ses as? BrowserSession)?.url ?? "")")
@@ -721,7 +802,7 @@ func commandLine(_ args: [String]) async -> Int32 {
     let kept = UserDefaults.standard.object(forKey: "extend"), angle = UserDefaults.standard.object(forKey: "seat")
     defer { UserDefaults.standard.set(kept, forKey: "extend"); UserDefaults.standard.set(angle, forKey: "seat") }     // pictures must not change the person's choice
     func shot(_ name: String, dark: Bool, _ set: (Model) -> Void) {
-        let m = Model(); set(m)
+    let m = Model(); m.devices = []; set(m)
         let host = NSHostingView(rootView: ContentView(m: m, up: Updater(m)).background(Color(nsColor: .windowBackgroundColor)).environment(\.controlActiveState, .key))
         let w = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: [.titled], backing: .buffered, defer: false)
         w.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
@@ -739,6 +820,11 @@ func commandLine(_ args: [String]) async -> Int32 {
     shot("6-auto", dark: false) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind, 30 updates a second." }
     shot("7-angle", dark: false) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"; $0.angleOpen = true; $0.angle = ViewingAngle(on: true, seat: [38, 60, 95, 150, 205]); $0.angleWork = "This Mac does this work." }
     shot("8-angle-new", dark: true) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"; $0.angleOpen = true; $0.angle = ViewingAngle() }
+    let tv = BrowserSession.Guest(id: "1", name: "Sony BRAVIA 4K GB", ip: "192.168.0.20", connected: true, cut: false, once: false)
+    shot("9-asks", dark: false) { $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080/4821"; $0.asks = [Ask(id: "a", name: "Sony BRAVIA 4K GB", ip: "192.168.0.20", number: "47", at: 0)] }
+    shot("10-devices", dark: true) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080/4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"
+        $0.guests = [tv, .init(id: "2", name: "Android, tx90pro", ip: "192.168.0.21", connected: false, cut: true, once: false), .init(id: "3", name: "iPad", ip: "192.168.0.22", connected: false, cut: false, once: true)] }
+    shot("11-trusted", dark: false) { $0.devicesOpen = true; $0.devices = [Device(id: "1", name: "Sony BRAVIA 4K GB", print: "", added: Date(), seen: Date(timeIntervalSinceNow: -7200), ip: ""), Device(id: "2", name: "Android, tx90pro", print: "", added: Date(), seen: Date(timeIntervalSinceNow: -400000), ip: "")] }
     shot("4-problem", dark: true) { $0.message = "A second screen needs Screen Recording permission. Turn on TellyBeam in System Settings > Privacy & Security > Screen & System Audio Recording, then reopen the app." }
 }
 
@@ -747,13 +833,14 @@ let args = Array(CommandLine.arguments.dropFirst())
 if args.contains(where: { ["--discover", "--dlna", "--miracast", "--browser"].contains($0) }) {
     Task.detached { exit(await commandLine(args)) }
     dispatchMain()
-} else if args.contains("--self-update") {
+} else if args.contains("--check-update") {
     Task.detached { exit(await Update.commandLine(args)) }
     dispatchMain()
 } else if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
     MainActor.assumeIsolated { _ = NSApplication.shared; snapshots(args[i + 1]); print(AppDelegate().menuText()) }
 } else {
     takeOverSettings()
+    if !UserDefaults.standard.bool(forKey: "codeOnSince2.12") { UserDefaults.standard.set(true, forKey: "codeOnSince2.12"); UserDefaults.standard.set(true, forKey: "pageCode") }     // on for everybody once; it can be turned off again
     MainActor.assumeIsolated {
         let app = NSApplication.shared, delegate = AppDelegate()
         app.delegate = delegate

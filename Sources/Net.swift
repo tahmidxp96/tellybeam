@@ -162,6 +162,7 @@ private let logFile: FileHandle? = {
     let u = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/TellyBeam.log")
     let size = (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? Int) ?? 0
     if size == 0 || size > 1_000_000 { try? Data().write(to: u) }
+    chmod(u.path, 0o600)        // for this user only
     let fd = open(u.path, O_WRONLY | O_APPEND)      // append, so that two copies running cannot overwrite each other
     let h = fd < 0 ? nil : FileHandle(fileDescriptor: fd, closeOnDealloc: false)
     try? h?.write(contentsOf: Data("--- started \(Date())\n".utf8))

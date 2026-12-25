@@ -16,6 +16,7 @@ struct StreamSettings {
     var angle = ViewingAngle()
     var extended = false        // displayID is our own extra screen
     var pageCode = true         // web page: ask for the 4-digit code
+    var ownTrust = false        // tests: keep allowed devices in memory only
     var port: UInt16 = 0        // web page: 0 picks the usual ones
 }
 
