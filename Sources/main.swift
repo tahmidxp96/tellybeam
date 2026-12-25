@@ -1,0 +1,741 @@
+import AppKit
+import Combine
+import Network
+import SwiftUI
+
+enum Target: Hashable, Identifiable {
+    case dlna(Renderer)
+    case miracast(name: String, endpoint: NWEndpoint)
+    case browser
+    var id: Self { self }
+    var name: String {
+        switch self { case .dlna(let r): r.name; case .miracast(let n, _): n; case .browser: "a web browser" }
+    }
+    var detail: String {
+        switch self {
+        case .dlna(let r): "DLNA" + (r.model.isEmpty ? "" : " · \(r.model)")
+        case .miracast: "Miracast over network · experimental"
+        case .browser: "Any device on this network"
+        }
+    }
+    /// Sets whose own network player is known to crash when told to play.
+    var unsafe: Bool { if case .dlna(let r) = self { r.name.contains("X7000G") } else { false } }
+    func session(_ s: StreamSettings) -> CastSession {
+        switch self {
+        case .dlna(let r): DLNASession(r, s)
+        case .miracast(_, let e): MiracastSession(e, s)
+        case .browser: BrowserSession(s)
+        }
+    }
+}
+
+func miracastEndpoint(_ host: String) -> NWEndpoint { .hostPort(host: NWEndpoint.Host(host), port: 7250) }
+
+@MainActor final class Model: ObservableObject {
+    enum State: Equatable { case idle, connecting(String), casting(String) }
+    @Published var state = State.idle
+    @Published var targets: [Target] = []
+    @Published var scanning = false
+    @Published var message = ""
+    @Published var address = ""
+    @Published var pageURL = ""
+    @Published var viewer = ""
+    @Published var others = false { didSet { if others { scan() } } }
+    @Published var sound = true
+    @Published var quietMac = UserDefaults.standard.object(forKey: "quietMac") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(quietMac, forKey: "quietMac"); updateMute() }
+    }
+    @Published var extend = UserDefaults.standard.bool(forKey: "extend") {
+        didSet { UserDefaults.standard.set(extend, forKey: "extend") }
+    }
+    @Published var pageCode = UserDefaults.standard.object(forKey: "pageCode") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(pageCode, forKey: "pageCode") }
+    }
+    @Published var angle = ViewingAngle.saved {
+        didSet { guard angle != oldValue else { return }; ViewingAngle.saved = angle; (session as? BrowserSession)?.setAngle(angle) }
+    }
+    @Published var angleOpen = false
+    @Published var angleWork = ""
+    @Published var matching = false
+    func matchSeat() { matching = true; (session as? BrowserSession)?.askSeat() }
+    /// What the TV shows now: auto, quick or smooth. A choice made here counts until the TV reports back.
+    private var askedMode: (mode: String, at: Date)?
+    var pictureMode: String {
+        if let a = askedMode, Date().timeIntervalSince(a.at) < 12 { return a.mode }
+        return viewer.contains("Auto. ") ? "auto" : viewer.contains("Quick mode") ? "quick" : viewer.contains("Smooth video") ? "smooth" : ""
+    }
+    func setPictureMode(_ m: String) { askedMode = (m, Date()); (session as? BrowserSession)?.askMode(m) }
+    var onTV: Bool { session is BrowserSession && !viewer.isEmpty }
+    @Published var display = CGMainDisplayID()
+    @Published var displays: [(id: CGDirectDisplayID, name: String)] = []
+
+    private var session: CastSession?
+    private var extra: VirtualDisplay?
+    private var job: Task<Void, Never>?
+    private var browser: NWBrowser?
+    private var wireless: [Target] = []
+    private var activity: NSObjectProtocol?
+
+    /// Silences the Mac only while something is really watching with sound.
+    private func updateMute() {
+        if quietMac, sound, !viewer.isEmpty, session is BrowserSession { MacSound.mute() } else { MacSound.restore() }
+    }
+
+    func launch() {
+        MacSound.restore()      // in case the app was closed abruptly last time
+        refreshDisplays()
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { self.refreshDisplays() }
+        }
+        let b = NWBrowser(for: .bonjour(type: "_display._tcp", domain: nil), using: .tcp)
+        b.browseResultsChangedHandler = { results, _ in
+            MainActor.assumeIsolated {
+                self.wireless = results.compactMap {
+                    if case .service(let n, _, _, _) = $0.endpoint { return .miracast(name: n, endpoint: $0.endpoint) }
+                    return nil
+                }
+                self.targets = self.targets.filter { if case .dlna = $0 { true } else { false } } + self.wireless
+            }
+        }
+        b.start(queue: .main)
+        browser = b
+    }
+
+    private func refreshDisplays() {
+        displays = NSScreen.screens.compactMap { s in
+            (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID).map { ($0, s.localizedName) }
+        }
+        if !displays.contains(where: { $0.id == display }) { display = CGMainDisplayID() }
+    }
+
+    func scan() {
+        guard !scanning else { return }
+        scanning = true; message = ""
+        Task {
+            do { targets = try await DLNA.discover().map(Target.dlna) + wireless }
+            catch { message = error.localizedDescription }
+            scanning = false
+        }
+    }
+
+    func connectToAddress(miracast: Bool) {
+        let ip = address.trimmingCharacters(in: .whitespaces)
+        guard !ip.isEmpty else { return }
+        run(ip) { miracast ? .miracast(name: ip, endpoint: miracastEndpoint(ip)) : .dlna(try await DLNA.find(host: ip)) }
+    }
+
+    func cast(_ t: Target) { run(t.name) { t } }
+
+    private func run(_ name: String, _ resolve: @escaping () async throws -> Target) {
+        guard state == .idle else { return }
+        state = .connecting(name); message = ""
+        var s = StreamSettings()
+        s.audio = sound; s.displayID = display; s.pageCode = pageCode; s.angle = angle
+        job = Task {
+            do {
+                let t = try await resolve()
+                try Task.checkCancellation()
+                if extend {
+                    guard CGPreflightScreenCaptureAccess() else {
+                        CGRequestScreenCaptureAccess()
+                        throw CastError("A second screen needs Screen Recording permission. Turn on TellyBeam in System Settings > Privacy & Security > Screen & System Audio Recording, then reopen the app.")
+                    }
+                    let v = try await ExtraScreen.add()
+                    extra = v
+                    s.displayID = v.displayID; s.extended = true
+                }
+                try Task.checkCancellation()
+                let ses = t.session(s)
+                session = ses
+                viewer = ""; askedMode = nil
+                angleWork = ""; matching = false
+                (ses as? BrowserSession)?.onSeat = { a in Task { @MainActor in self.matching = false; self.angle = a } }
+                (ses as? BrowserSession)?.onAngleWork = { t in Task { @MainActor in self.angleWork = t } }
+                (ses as? BrowserSession)?.onStatus = { t in Task { @MainActor in self.viewer = t; self.updateMute() } }
+                ses.onEnded = { why in Task { @MainActor in
+                    guard self.session === ses, case .casting = self.state else { return }
+                    await self.teardown(); self.message = why
+                } }
+                activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleDisplaySleepDisabled, .latencyCritical], reason: "Casting")
+                try await ses.start()
+                try Task.checkCancellation()
+                pageURL = (ses as? BrowserSession)?.url ?? ""
+                state = .casting(t.name)
+            } catch {
+                let cancelled = Task.isCancelled || error is CancellationError
+                await teardown()
+                if !cancelled { message = error.localizedDescription }
+            }
+        }
+    }
+
+    func copyAddress() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(pageURL, forType: .string)
+    }
+
+    func stop() async {
+        if case .connecting = state { job?.cancel(); await job?.value } else { await teardown() }
+    }
+
+    private func teardown() async {
+        let s = session
+        session = nil
+        viewer = ""; pageURL = ""
+        MacSound.restore()
+        await s?.stop()
+        extra = nil      // macOS moves its windows back to the Mac
+        if let a = activity { ProcessInfo.processInfo.endActivity(a); activity = nil }
+        state = .idle
+    }
+}
+
+@MainActor enum About {
+    static func show() {
+        let text = """
+        Shows this Mac on a TV through the TV's own web browser.
+
+        Second Screen: quick mouse and typing
+        Copy of This Mac: smooth 1080p video
+
+        For the best picture, connect the TV to the router with a network cable.
+        """
+        let style = NSMutableParagraphStyle(); style.alignment = .center
+        let credits = NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize), .foregroundColor: NSColor.labelColor, .paragraphStyle: style])
+        NSApp.activate()
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: credits])
+    }
+}
+
+private extension String { var capitalizedFirst: String { prefix(1).uppercased() + dropFirst() } }
+
+struct ContentView: View {
+    @ObservedObject var m: Model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            switch m.state {
+            case .idle: picker
+            case .connecting(let n): status("Starting \(n)…", m.extend ? "Adding the second screen. This Mac may flicker briefly." : "If macOS asks what to share, choose your entire screen.", busy: true)
+            case .casting(let n):
+                if m.pageURL.isEmpty { status("Casting to \(n)", "This Mac stays awake while casting.", busy: false) } else { page }
+            }
+            if !m.message.isEmpty { problem }
+        }
+        .padding(20)
+        .frame(width: 420, alignment: .leading)
+        .frame(minHeight: 360, alignment: .top)
+    }
+
+    private var problem: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(m.message, systemImage: "exclamationmark.triangle.fill")
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            if m.message.contains("Screen Recording") {
+                Button("Open System Settings…") {
+                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+                }
+            }
+        }
+    }
+
+    private var picker: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 12) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 52, height: 52).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("TellyBeam").font(.system(.title2, design: .rounded).weight(.bold))
+                    Text("This Mac on your TV, no cable").foregroundStyle(.secondary)
+                }
+            }
+            HStack(spacing: 12) {
+                ModeCard(title: "Copy", detail: "The TV shows this Mac's screen", second: false, on: !m.extend) { m.extend = false }
+                ModeCard(title: "Second Screen", detail: "The TV is extra space for windows", second: true, on: m.extend) { m.extend = true }
+            }
+            card {
+                if m.displays.count > 1 && !m.extend {
+                    Picker("Screen to copy", selection: $m.display) { ForEach(m.displays, id: \.id) { Text($0.name).tag($0.id) } }
+                    Divider()
+                }
+                row("Play sound on the TV", $m.sound)
+                Divider()
+                row("Mute this Mac meanwhile", $m.quietMac).disabled(!m.sound)
+                Divider()
+                row("Require a code to watch", $m.pageCode)
+                if !m.pageCode {
+                    Label("Anyone on this network can watch while you cast.", systemImage: "eye")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Button { m.cast(.browser) } label: { Text("Start Casting").fontWeight(.semibold).frame(maxWidth: .infinity) }
+                .controlSize(.extraLarge).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+            DisclosureGroup("Other Ways to Cast", isExpanded: $m.others) { direct.padding(.top, 8) }
+        }
+    }
+
+    private func card<V: View>(@ViewBuilder _ content: () -> V) -> some View {
+        VStack(alignment: .leading, spacing: 9) { content() }
+            .padding(.horizontal, 14).padding(.vertical, 11).frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func row(_ title: String, _ on: Binding<Bool>) -> some View {
+        Toggle(isOn: on) { Text(title).frame(maxWidth: .infinity, alignment: .leading) }.toggleStyle(.switch).controlSize(.small)
+    }
+
+    private var direct: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("TVs and adapters on this network")
+                Spacer()
+                if m.scanning { ProgressView().controlSize(.small) }
+                Button("Search Again", systemImage: "arrow.clockwise") { m.scan() }
+                    .labelStyle(.iconOnly).disabled(m.scanning).help("Search again")
+            }
+            ScrollView {
+                VStack(spacing: 6) {
+                    if m.targets.isEmpty {
+                        Text(m.scanning ? "Searching…" : "No screens found. Check the TV is on and on the same network, or enter its address below.")
+                            .foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.top, 20)
+                    }
+                    ForEach(m.targets) { t in
+                        Button { m.cast(t) } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "tv").font(.title3)
+                                VStack(alignment: .leading) {
+                                    Text(t.name)
+                                    Text(t.unsafe ? "Makes this TV restart. Use Start Casting above instead." : t.detail).font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+                            .padding(8).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(t.unsafe)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .frame(height: 130)
+            HStack {
+                TextField("TV or adapter IP address", text: $m.address)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { m.connectToAddress(miracast: false) }
+                Menu("Connect") {
+                    Button("As Sony / DLNA TV") { m.connectToAddress(miracast: false) }
+                    Button("As Microsoft 4K adapter (experimental)") { m.connectToAddress(miracast: true) }
+                }
+                .fixedSize().disabled(m.address.isEmpty)
+            }
+        }
+    }
+
+    private var page: some View {
+        let on = !m.viewer.isEmpty
+        return VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 12) {
+                Image(systemName: on ? "tv.fill" : "tv").font(.title2).foregroundStyle(on ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary))
+                    .frame(width: 52, height: 52)
+                    .background(on ? AnyShapeStyle(.tint) : AnyShapeStyle(.quaternary), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(on ? "On the TV" : "Waiting for the TV").font(.system(.title2, design: .rounded).weight(.bold))
+                    Text(on ? live : m.extend ? "Second screen is ready" : "Copy of this Mac is ready").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                if !on { ProgressView().controlSize(.small) }
+            }
+            .accessibilityElement(children: .combine)
+            if on {
+                VStack(alignment: .leading, spacing: 8) {
+                    Picker("Picture mode", selection: Binding(get: { m.pictureMode }, set: { m.setPictureMode($0) })) {
+                        Text("Auto").tag("auto"); Text("Quick").tag("quick"); Text("Smooth").tag("smooth")
+                    }
+                    .pickerStyle(.segmented).labelsHidden()
+                    Text(["quick": "Always fast. Best for working.", "smooth": "Always smooth. Best for films."][m.pictureMode] ?? "Quick while you use the mouse, smooth video when you stop.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            } else {
+                Text("Open the TV's web browser and go to this address. A page that is already open reconnects by itself.").fixedSize(horizontal: false, vertical: true)
+            }
+            card {
+                HStack {
+                    Text(m.pageURL.replacingOccurrences(of: "http://", with: "")).font(.system(size: on ? 15 : 24, weight: .semibold, design: .monospaced))
+                        .textSelection(.enabled).lineLimit(1).minimumScaleFactor(0.6)
+                    Spacer()
+                    Button("Copy Address", systemImage: "doc.on.doc") { m.copyAddress() }.labelStyle(.iconOnly).help("Copy the address")
+                }
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                tip("av.remote", "Press OK on the remote for sound and full screen. Then any arrow opens the menu.")
+                if m.extend { tip("macwindow.on.rectangle", "Drag windows past the right edge of this Mac's screen.") }
+                if !m.sound { tip("speaker.slash", "Sound stays on this Mac. To play it on the TV, stop casting and turn it on.") }
+            }
+            if m.sound { card { row("Mute this Mac meanwhile", $m.quietMac) } }
+            if on { DisclosureGroup("Viewing Angle", isExpanded: $m.angleOpen) { angle.padding(.top, 8) } }
+            Button { Task { await m.stop() } } label: { Text("Stop Casting").frame(maxWidth: .infinity) }.controlSize(.extraLarge)
+            Text("You can close this window. TellyBeam stays in the menu bar.").font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity)
+        }
+    }
+
+    /// The newest report, without the parts the window already shows.
+    private var live: String {
+        let t = ["TV connected. ", "Auto. ", "Quick mode: ", "Smooth video: ", "Quick mode.", "Smooth video."].reduce(m.viewer) { $0.replacingOccurrences(of: $1, with: "") }
+        let now = m.viewer.contains("Quick mode") ? "Quick now" : m.viewer.contains("Smooth video") ? "Smooth now" : ""
+        return t.isEmpty ? (now.isEmpty ? "Connected" : now) : now.isEmpty ? t.capitalizedFirst : "\(now), \(t)"
+    }
+
+    private var angle: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if m.angle.seat != nil {
+                Toggle("Correct the picture for my seat", isOn: $m.angle.on)
+                Picker("Amount", selection: $m.angle.amount) { Text("Half").tag(0.5); Text("Full").tag(1.0) }
+                    .pickerStyle(.segmented).disabled(!m.angle.on)
+            }
+            Button(m.angle.seat == nil ? "Match From My Seat" : "Match Again") { m.matchSeat() }.disabled(m.viewer.isEmpty)
+            Text(m.matching ? "Look at the TV and use its remote. Stay in your usual seat."
+                 : m.angle.seat == nil ? "Takes about a minute with the TV remote. You match five boxes from your usual seat, then compare the picture with and without the correction."
+                 : "Matched to your seat on this TV. Half suits a room where others watch from the front. Match again if you move or change the TV's picture settings." + (m.angleWork.isEmpty ? "" : " " + m.angleWork))
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func tip(_ icon: String, _ text: String) -> some View {
+        Label { Text(text).fixedSize(horizontal: false, vertical: true) } icon: { Image(systemName: icon).foregroundStyle(.secondary).frame(width: 22) }
+    }
+
+    private func status(_ title: String, _ detail: String, busy: Bool) -> some View {
+        VStack(spacing: 12) {
+            if busy { ProgressView() } else { Image(systemName: "tv.fill").font(.system(size: 44)).foregroundStyle(.tint) }
+            Text(title).font(.headline)
+            Text(detail).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            if busy { Button("Cancel") { Task { await m.stop() } }.controlSize(.large).keyboardShortcut(.cancelAction) }
+            else { Button("Stop Casting") { Task { await m.stop() } }.controlSize(.large) }
+        }
+        .frame(maxWidth: .infinity, minHeight: 300)
+    }
+}
+
+/// One of the two main choices, with a small drawing of what the TV will show.
+private struct ModeCard: View {
+    let title: String, detail: String, second: Bool, on: Bool, pick: () -> Void
+    var body: some View {
+        Button(action: pick) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .bottom, spacing: 8) {
+                    screen(48, 31, [CGRect(x: 6, y: 6, width: 20, height: 13)])
+                    screen(76, 45, second ? [CGRect(x: 10, y: 9, width: 34, height: 24)] : [CGRect(x: 9, y: 9, width: 32, height: 19)], tv: true)
+                }
+                .frame(maxWidth: .infinity).padding(.top, 6).padding(.bottom, 4)
+                HStack { Text(title).font(.headline); Spacer(); Image(systemName: on ? "checkmark.circle.fill" : "circle").foregroundStyle(on ? AnyShapeStyle(.tint) : AnyShapeStyle(.tertiary)) }
+                Text(detail).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(on ? AnyShapeStyle(.tint.opacity(0.12)) : AnyShapeStyle(.quaternary.opacity(0.5)), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(on ? AnyShapeStyle(.tint) : AnyShapeStyle(.clear), lineWidth: 2))
+            .contentShape(RoundedRectangle(cornerRadius: 14))
+        }
+        .buttonStyle(.plain).accessibilityLabel("\(title). \(detail)").accessibilityAddTraits(on ? .isSelected : [])
+    }
+    /// A copy shows the same window on both; a second screen has a window of its own.
+    private func screen(_ w: CGFloat, _ h: CGFloat, _ windows: [CGRect], tv: Bool = false) -> some View {
+        let own = tv && second
+        return VStack(spacing: 2) {
+            ZStack(alignment: .topLeading) {
+                RoundedRectangle(cornerRadius: 5).fill(on ? AnyShapeStyle(.tint.opacity(tv ? 0.95 : 0.45)) : AnyShapeStyle(.secondary.opacity(tv ? 0.6 : 0.35)))
+                ForEach(windows.indices, id: \.self) { i in
+                    RoundedRectangle(cornerRadius: 2.5).fill(own ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.white)).frame(width: windows[i].width, height: windows[i].height).offset(x: windows[i].minX, y: windows[i].minY)
+                }
+            }
+            .frame(width: w, height: h)
+            Capsule().fill(.secondary.opacity(0.5)).frame(width: w * (tv ? 0.4 : 1.1), height: 3)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
+    let model = Model()
+    var window: NSWindow!
+    private var item: NSStatusItem!
+    private var watching: Set<AnyCancellable> = []
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        NSApp.mainMenu = menuBar()
+        // The Dock can keep showing an older saved icon, so hand it the current one.
+        if let u = Bundle.main.url(forResource: "TellyBeamIcon", withExtension: "icns"), let i = NSImage(contentsOf: u) { NSApp.applicationIconImage = i }
+        window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+        window.title = "TellyBeam"
+        window.isReleasedWhenClosed = false
+        let host = NSHostingController(rootView: ContentView(m: model))
+        host.sizingOptions = [.preferredContentSize]     // grow and shrink with the content
+        window.contentViewController = host
+        window.center()
+        window.setFrameAutosaveName("main")
+
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let menu = NSMenu(); menu.delegate = self
+        item.menu = menu
+        model.$viewer.combineLatest(model.$state).receive(on: RunLoop.main).sink { [weak self] viewer, state in
+            MainActor.assumeIsolated {
+                let text = state == .idle ? "TellyBeam, not casting" : viewer.isEmpty ? "TellyBeam, waiting for the TV" : "TellyBeam, on the TV"
+                self?.item.button?.image = NSImage(systemSymbolName: viewer.isEmpty ? "tv" : "tv.fill", accessibilityDescription: text)
+                self?.item.button?.toolTip = text
+            }
+        }.store(in: &watching)
+        // A problem must not go unseen when the window is closed.
+        model.$message.filter { !$0.isEmpty }.receive(on: RunLoop.main).sink { [weak self] _ in MainActor.assumeIsolated { self?.showWindow(nil) } }.store(in: &watching)
+        showWindow(nil)
+        model.launch()
+    }
+
+    // MARK: menus
+
+    /// Every menu as text, for the checks.
+    func menuText() -> String {
+        func lines(_ m: NSMenu, _ depth: Int) -> [String] {
+            m.items.filter { !$0.isSeparatorItem }.flatMap { i -> [String] in
+                let k = i.keyEquivalent.isEmpty ? "" : "   [" + (i.keyEquivalentModifierMask.contains(.option) ? "opt " : "") + (i.keyEquivalentModifierMask.contains(.shift) ? "shift " : "") + "cmd " + i.keyEquivalent + "]"
+                let usable = i.target === self && !validateMenuItem(i) ? "  (off now)" : ""
+                return [String(repeating: "    ", count: depth) + (i.submenu?.title ?? i.title) + k + usable] + (i.submenu.map { lines($0, depth + 1) } ?? [])
+            }
+        }
+        return lines(menuBar(), 0).joined(separator: "\n")
+    }
+
+    private func menuBar() -> NSMenu {
+        func menu(_ title: String, _ items: [NSMenuItem]) -> NSMenuItem {
+            let top = NSMenuItem(), m = NSMenu(title: title)
+            items.forEach { m.addItem($0) }
+            top.submenu = m
+            return top
+        }
+        func entry(_ title: String, _ action: Selector, _ key: String = "", _ mods: NSEvent.ModifierFlags = .command) -> NSMenuItem {
+            let i = NSMenuItem(title: title, action: action, keyEquivalent: key); i.keyEquivalentModifierMask = mods
+            return i
+        }
+        let windows = menu("Window", [entry("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"), entry("Zoom", #selector(NSWindow.performZoom(_:))),
+                                      entry("Close", #selector(NSWindow.performClose(_:)), "w"), .separator(), entry("TellyBeam", #selector(showWindow(_:)), "0"),
+                                      .separator(), entry("Bring All to Front", #selector(NSApplication.arrangeInFront(_:)))])
+        let services = menu("Services", []); services.title = "Services"
+        let help = menu("Help", [entry("TellyBeam Help", #selector(openHelp(_:)), "?"), .separator(), entry("What's New", #selector(openReleases(_:))),
+                                 entry("Report a Problem…", #selector(openIssues(_:))), .separator(),
+                                 entry("Open Screen Recording Settings…", #selector(openPermission(_:))), entry("Show Log in Finder", #selector(showLog(_:)))])
+        let bar = NSMenu()
+        for m in [menu("TellyBeam", [entry("About TellyBeam", #selector(showAbout(_:))), entry("Check for Updates…", #selector(openReleases(_:))), .separator(),
+                                      services, .separator(),
+                                      entry("Hide TellyBeam", #selector(NSApplication.hide(_:)), "h"),
+                                      entry("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
+                                      entry("Show All", #selector(NSApplication.unhideAllApplications(_:))), .separator(),
+                                      entry("Quit TellyBeam", #selector(NSApplication.terminate(_:)), "q")]),
+                  menu("Edit", [entry("Undo", Selector(("undo:")), "z"), entry("Redo", Selector(("redo:")), "z", [.command, .shift]), .separator(),
+                                entry("Cut", #selector(NSText.cut(_:)), "x"), entry("Copy", #selector(NSText.copy(_:)), "c"),
+                                entry("Paste", #selector(NSText.paste(_:)), "v"), entry("Select All", #selector(NSText.selectAll(_:)), "a")]),
+                  menu("Casting", castItems(keys: true) + [.separator()] + optionItems()),
+                  menu("TV", tvItems(keys: true)), windows, help] { bar.addItem(m) }
+        NSApp.windowsMenu = windows.submenu; NSApp.servicesMenu = services.submenu; NSApp.helpMenu = help.submenu
+        return bar
+    }
+
+    private func own(_ t: String, _ a: Selector, _ k: String = "", _ mods: NSEvent.ModifierFlags = .command, tag: String? = nil) -> NSMenuItem {
+        let i = NSMenuItem(title: t, action: a, keyEquivalent: k); i.keyEquivalentModifierMask = mods; i.target = self; i.representedObject = tag
+        return i
+    }
+
+    private func castItems(keys: Bool) -> [NSMenuItem] {
+        func k(_ s: String) -> String { keys ? s : "" }
+        return [own("Start as Copy of This Mac", #selector(startCopy(_:)), k("1")), own("Start as Second Screen", #selector(startSecond(_:)), k("2")),
+                own("Stop Casting", #selector(stopCast(_:)), k(".")), .separator(), own("Copy Address for the TV", #selector(copyAddress(_:)), k("c"), [.command, .shift])]
+    }
+
+    /// The same choices as in the window. Sound and the code are settled when a cast starts.
+    private func optionItems() -> [NSMenuItem] {
+        let screens = NSMenuItem(title: "Screen to Copy", action: nil, keyEquivalent: ""), list = NSMenu(title: "Screen to Copy")
+        list.delegate = self; screens.submenu = list
+        return [screens, .separator(), own("Play Sound on the TV", #selector(toggleSound(_:))),
+                own("Mute This Mac While the TV Is Playing", #selector(toggleQuiet(_:))),
+                own("Require a Code to Watch", #selector(toggleCode(_:)))]
+    }
+
+    private func tvItems(keys: Bool) -> [NSMenuItem] {
+        let mods: NSEvent.ModifierFlags = [.command, .option]
+        func k(_ s: String) -> String { keys ? s : "" }
+        return [.sectionHeader(title: "Picture Mode"), own("Auto", #selector(pickMode(_:)), k("1"), mods, tag: "auto"), own("Quick, for Working", #selector(pickMode(_:)), k("2"), mods, tag: "quick"),
+                own("Smooth, for Films", #selector(pickMode(_:)), k("3"), mods, tag: "smooth"), .separator(),
+                .sectionHeader(title: "Viewing Angle"), own("Correct the Picture for My Seat", #selector(toggleAngle(_:))),
+                own("Half Strength", #selector(pickAmount(_:)), tag: "0.5"), own("Full Strength", #selector(pickAmount(_:)), tag: "1"),
+                own("Match From My Seat…", #selector(matchSeat(_:)))]
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        if menu.title == "Screen to Copy" {
+            for d in model.displays { let i = own(d.name, #selector(pickScreen(_:)), tag: String(d.id)); menu.addItem(i) }
+            return
+        }
+        // the menu bar icon's menu
+        let line = switch model.state { case .idle: "Not casting"; case .connecting: "Starting…"; case .casting: model.viewer.isEmpty ? "Waiting for the TV" : model.viewer }
+        menu.addItem(withTitle: line, action: nil, keyEquivalent: "")
+        menu.addItem(.separator())
+        castItems(keys: false).forEach { menu.addItem($0) }
+        menu.addItem(.separator())
+        for (title, items) in [("Casting Options", optionItems()), ("TV Picture", tvItems(keys: false))] {
+            let top = NSMenuItem(title: title, action: nil, keyEquivalent: ""), sub = NSMenu(title: title)
+            items.forEach { sub.addItem($0) }; top.submenu = sub; menu.addItem(top)
+        }
+        menu.addItem(.separator())
+        let open = menu.addItem(withTitle: "Open TellyBeam", action: #selector(showWindow(_:)), keyEquivalent: ""); open.target = self
+        menu.addItem(withTitle: "Quit TellyBeam", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+    }
+
+    func validateMenuItem(_ i: NSMenuItem) -> Bool {
+        // A checkmark shows which kind is running.
+        if i.action == #selector(startCopy(_:)) { i.state = model.state != .idle && !model.extend ? .on : .off }
+        if i.action == #selector(startSecond(_:)) { i.state = model.state != .idle && model.extend ? .on : .off }
+        let tag = i.representedObject as? String
+        switch i.action {
+        case #selector(toggleSound(_:)): i.state = model.sound ? .on : .off
+        case #selector(toggleQuiet(_:)): i.state = model.quietMac ? .on : .off
+        case #selector(toggleCode(_:)): i.state = model.pageCode ? .on : .off
+        case #selector(pickScreen(_:)): i.state = tag == String(model.display) ? .on : .off
+        case #selector(pickMode(_:)): i.state = model.onTV && tag == model.pictureMode ? .on : .off
+        case #selector(toggleAngle(_:)): i.state = model.angle.seat != nil && model.angle.on ? .on : .off
+        case #selector(pickAmount(_:)): i.state = model.angle.seat != nil && tag.flatMap(Double.init) == model.angle.amount ? .on : .off
+        default: break
+        }
+        return switch i.action {
+        case #selector(toggleSound(_:)), #selector(toggleCode(_:)), #selector(pickScreen(_:)): model.state == .idle
+        case #selector(toggleQuiet(_:)): model.sound
+        case #selector(pickMode(_:)), #selector(matchSeat(_:)): model.onTV
+        case #selector(toggleAngle(_:)): model.angle.seat != nil
+        case #selector(pickAmount(_:)): model.angle.seat != nil && model.angle.on
+        case #selector(startCopy(_:)), #selector(startSecond(_:)): model.state == .idle
+        case #selector(stopCast(_:)): model.state != .idle
+        case #selector(copyAddress(_:)): model.state != .idle && !model.pageURL.isEmpty
+        default: true
+        }
+    }
+
+    @objc func toggleSound(_ s: Any?) { model.sound.toggle() }
+    @objc func toggleQuiet(_ s: Any?) { model.quietMac.toggle() }
+    @objc func toggleCode(_ s: Any?) { model.pageCode.toggle() }
+    @objc func toggleAngle(_ s: Any?) { model.angle.on.toggle() }
+    @objc func matchSeat(_ s: Any?) { model.angleOpen = true; model.matchSeat(); showWindow(nil) }
+    private func tag(_ s: Any?) -> String { (s as? NSMenuItem)?.representedObject as? String ?? "" }
+    @objc func pickMode(_ s: Any?) { model.setPictureMode(tag(s)) }
+    @objc func pickAmount(_ s: Any?) { if let a = Double(tag(s)) { model.angle.amount = a } }
+    @objc func pickScreen(_ s: Any?) { if let d = CGDirectDisplayID(tag(s)) { model.display = d } }
+    private func open(_ s: String) { if let u = URL(string: s) { NSWorkspace.shared.open(u) } }
+    @objc func openHelp(_ s: Any?) { open("https://tahmidxp96.github.io/tellybeam/#questions") }
+    @objc func openReleases(_ s: Any?) { open("https://github.com/tahmidxp96/tellybeam/releases/latest") }
+    @objc func openIssues(_ s: Any?) { open("https://github.com/tahmidxp96/tellybeam/issues") }
+    @objc func openPermission(_ s: Any?) { open("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") }
+    @objc func showLog(_ s: Any?) { NSWorkspace.shared.activateFileViewerSelecting([FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/TellyBeam.log")]) }
+    @objc func showAbout(_ s: Any?) { About.show() }
+    @objc func startCopy(_ s: Any?) { model.extend = false; model.cast(.browser) }
+    @objc func startSecond(_ s: Any?) { model.extend = true; model.cast(.browser) }
+    @objc func stopCast(_ s: Any?) { Task { await model.stop() } }
+    @objc func copyAddress(_ s: Any?) { model.copyAddress() }
+    @objc func showWindow(_ s: Any?) { window.makeKeyAndOrderFront(nil); NSApp.activate() }
+
+    func applicationShouldHandleReopen(_ a: NSApplication, hasVisibleWindows: Bool) -> Bool { if !hasVisibleWindows { showWindow(nil) }; return true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { model.state == .idle }
+    func applicationShouldTerminate(_ a: NSApplication) -> NSApplication.TerminateReply {
+        if model.state == .idle { return .terminateNow }
+        Task { await model.stop(); a.reply(toApplicationShouldTerminate: true) }   // tell the TV to stop first
+        return .terminateLater
+    }
+}
+
+// MARK: command line: --discover | --dlna <ip or description URL> | --miracast <ip> | --browser [--extend] [--no-code] [--test-pattern] [--no-audio] [--seconds N]
+
+func commandLine(_ args: [String]) async -> Int32 {
+    func value(_ k: String) -> String? { args.firstIndex(of: k).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
+    do {
+        if args.contains("--discover") {
+            for r in try await DLNA.discover() { print("\(r.host)\t\(r.name)\t\(r.model)\t\(r.avTransport)\t\(r.connectionManager?.absoluteString ?? "-")") }
+            return 0
+        }
+        var s = StreamSettings()
+        s.testPattern = args.contains("--test-pattern")
+        s.audio = !args.contains("--no-audio")
+        s.pageCode = !args.contains("--no-code")
+        s.busy = args.contains("--busy")
+        s.still = args.contains("--still")
+        s.breakEncoder = args.contains("--break-encoder")
+        s.pointer = args.contains("--pointer")
+        s.mouseDemo = args.contains("--mouse-demo")
+        s.words = args.contains("--words")
+        s.cursorBoth = args.contains("--cursor-both")
+        s.port = UInt16(value("--port") ?? "") ?? 0     // for tests, away from a TV page that is still open
+        if let a = value("--angle")?.split(separator: ",").compactMap({ Double($0) }), ViewingAngle.valid(a) { s.angle = ViewingAngle(on: true, seat: a) }     // for tests: 38,60,95,150,205
+        let target: Target
+        if let h = value("--miracast") { target = .miracast(name: h, endpoint: miracastEndpoint(h)) }
+        else if let h = value("--dlna") {
+            target = .dlna(h.hasPrefix("http") ? try await DLNA.describe(URL(string: h)!) : try await DLNA.find(host: h))
+        } else if args.contains("--browser") { target = .browser } else { return 2 }
+        let extra = args.contains("--extend") ? try await ExtraScreen.add() : nil
+        if let extra { s.displayID = extra.displayID; s.extended = true }
+        defer { withExtendedLifetime(extra) {} }
+        let ses = target.session(s)
+        ses.onEnded = { logLine("Ended: \($0)"); exit(3) }
+        do { try await ses.start() } catch { await ses.stop(); throw error }
+        logLine("CASTING to \(target.name) \((ses as? BrowserSession)?.url ?? "")")
+        if args.contains("--mode-later"), let b = ses as? BrowserSession {     // test: change the picture mode from the Mac while casting
+            Task { for m in ["quick", "smooth", "auto"] { try await Task.sleep(nanoseconds: 7_000_000_000); logLine("Asking for \(m)"); b.askMode(m) } }
+        }
+        if args.contains("--angle-later") {     // test: change the viewing angle while casting
+            Task { while true { for (on, k) in [(true, 0.5), (true, 1.0), (false, 1.0)] { try await Task.sleep(nanoseconds: 3_000_000_000); (ses as? BrowserSession)?.setAngle(ViewingAngle(on: on, seat: [38, 60, 95, 150, 205], amount: k)) } } }
+        }
+        try await Task.sleep(nanoseconds: UInt64((Double(value("--seconds") ?? "") ?? 3600) * 1e9))
+        await ses.stop()
+        logLine("STOPPED")
+        return 0
+    } catch {
+        logLine("Error: \(error.localizedDescription)")
+        return 1
+    }
+}
+
+/// Draws the window's main states to pictures without showing anything: --snapshot FOLDER
+@MainActor func snapshots(_ folder: String) {
+    if let u = Bundle.main.url(forResource: "TellyBeamIcon", withExtension: "icns"), let i = NSImage(contentsOf: u) { NSApp.applicationIconImage = i }
+    let kept = UserDefaults.standard.object(forKey: "extend"), angle = UserDefaults.standard.object(forKey: "seat")
+    defer { UserDefaults.standard.set(kept, forKey: "extend"); UserDefaults.standard.set(angle, forKey: "seat") }     // pictures must not change the person's choice
+    func shot(_ name: String, dark: Bool, _ set: (Model) -> Void) {
+        let m = Model(); set(m)
+        let host = NSHostingView(rootView: ContentView(m: m).background(Color(nsColor: .windowBackgroundColor)).environment(\.controlActiveState, .key))
+        let w = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: [.titled], backing: .buffered, defer: false)
+        w.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        w.contentView = host
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(folder)/\(name).png"))
+    }
+    shot("1-start", dark: false) { _ in }
+    shot("2-waiting", dark: true) { $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080" }
+    shot("3-on-tv", dark: false) { $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.extend = true; $0.viewer = "TV connected. Quick mode: about 0.05 s behind, 30 updates a second." }
+    shot("5-smooth", dark: true) { $0.extend = false; $0.sound = false; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.viewer = "TV connected. Smooth video: 1.2 s behind, plus the TV's own delay." }
+    shot("6-auto", dark: false) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind, 30 updates a second." }
+    shot("7-angle", dark: false) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"; $0.angleOpen = true; $0.angle = ViewingAngle(on: true, seat: [38, 60, 95, 150, 205]); $0.angleWork = "This Mac does this work." }
+    shot("8-angle-new", dark: true) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"; $0.angleOpen = true; $0.angle = ViewingAngle() }
+    shot("4-problem", dark: true) { $0.message = "A second screen needs Screen Recording permission. Turn on TellyBeam in System Settings > Privacy & Security > Screen & System Audio Recording, then reopen the app." }
+}
+
+signal(SIGPIPE, SIG_IGN)
+let args = Array(CommandLine.arguments.dropFirst())
+if args.contains(where: { ["--discover", "--dlna", "--miracast", "--browser"].contains($0) }) {
+    Task.detached { exit(await commandLine(args)) }
+    dispatchMain()
+} else if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
+    MainActor.assumeIsolated { _ = NSApplication.shared; snapshots(args[i + 1]); print(AppDelegate().menuText()) }
+} else {
+    takeOverSettings()
+    MainActor.assumeIsolated {
+        let app = NSApplication.shared, delegate = AppDelegate()
+        app.delegate = delegate
+        app.setActivationPolicy(.regular)
+        withExtendedLifetime(delegate) { app.run() }
+    }
+}

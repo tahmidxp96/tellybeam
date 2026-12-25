@@ -1,0 +1,1531 @@
+import CoreImage
+import Foundation
+import ImageIO
+import Network
+import UniformTypeIdentifiers
+
+/// Shows the screen on a web page, for anything with a browser on the same network.
+final class BrowserSession: CastSession {
+    var onEnded: ((String) -> Void)?
+    private(set) var url = ""
+    private let settings: StreamSettings, pipeline: Pipeline
+    private let q = DispatchQueue(label: "cast.web", qos: .userInteractive)
+    private let jpegQ = DispatchQueue(label: "cast.jpeg", qos: .userInitiated)
+    private let ci = CIContext()
+    private let code = String(format: "%04d", Int.random(in: 0...9999))
+    private var listener: NWListener?
+    private var viewers: [ObjectIdentifier: Viewer] = [:]
+    // The viewer asks for each piece, so a slow one skips ahead instead of falling further behind.
+    private var ring: [(seq: Int, key: Bool, video: Bool, time: Double, data: [UInt8])] = []
+    private var nextSeq = 1, latest: Pipeline.VideoFrame?
+    private var waitingSegments: [Wait] = [], waitingPictures: [(v: Viewer, delay: Double, id: String, since: Double)] = []
+    private var badTries: [String: Set<String>] = [:]
+    private var mp4 = FMP4()
+    private var lastAudio = Date.distantPast
+    private var jpegBusy = false, askedPicture = 0.0
+    private var dirty = true, sharpened = false, changeAt = 0.0, loudAt = 0.0
+    private var trips: [String: (sentAt: Double, sharp: Bool, total: Double, count: Int)] = [:], behind: [String: Double] = [:]
+    private var jpegs: [(n: Int, time: Double, sharp: Bool, data: Data)] = [], jpegCount = 0, served: [String: Int] = [:]
+    private var lastSegment = Date(), videoOn = true
+    private var lastViewer = Date.distantPast, status = ""
+    var onStatus: ((String) -> Void)?
+    private var health: [String: Health] = [:], quality = Quality.ladder[1], pictureLevel = 1
+    private var sizeSeq = 0, sps: [UInt8] = []      // pieces before sizeSeq have another picture size
+    private var lastPicture = 0.0
+    private var still = false, changedAt = 0.0, otherSince: Double?
+
+    private struct Wait {
+        let v: Viewer, from: Int, base: Double, frames: Int
+        let sound, whole, split: Bool, shift: Double     // shift: play the sound this much later. whole: pieces start at a keyframe; split: picture and sound apart
+    }
+    // Quick mode: only the squares that changed, pushed the moment they change.
+    private var links: [ObjectIdentifier: QuickLink] = [:], screen: CVPixelBuffer?, screenAt = 0.0, cols = 30, rows = 17
+    private lazy var edges = [Float](repeating: 0, count: cols * rows)       // how much text each square holds
+    private let textFirst = !CommandLine.arguments.contains("--no-text-first")       // for comparing
+    private var aac: [(n: Int, data: [UInt8], time: Double)] = [], aacNext = 1, waitingAAC: [(v: Viewer, from: Int, base: Int)] = []
+    private var mouse = MouseWatch(), motion: [Double] = [], autoOn: Set<String> = []       // auto mode
+    private var peak: Int32 = 0, levelBytes = 0
+    private var pcm = Data(), pcmEnd = 0, pcmFilm = 0.0, waitingSound: [(v: Viewer, from: Int)] = []     // positions in bytes
+
+    private final class Viewer {
+        let c: NWConnection
+        init(_ c: NWConnection) { self.c = c }
+    }
+
+    init(_ s: StreamSettings) {
+        var s = s
+        let first = Quality.ladder[1]     // starts good, and rises once the TV proves it can follow
+        s.bitrate = first.bitrate
+        s.padToBitrate = false
+        s.captureFPS = 60
+        s.delay = 0
+        s.keyframeSeconds = first.keySeconds    // the TV only accepts pieces that start with a full picture, so keep them short
+        settings = s
+        pipeline = Pipeline(s)
+        angle = s.angle
+    }
+
+    // Viewing angle: the TVs do the work when all of them can keep up, otherwise this Mac does. Each TV times its own drawing and reports it.
+    var onAngleWork: ((String) -> Void)?
+    private var angle = ViewingAngle(), angleCan: [String: Bool] = [:], seenAt: [String: Double] = [:]
+    private var seatAsk = 0, modeAsk = (n: 0, mode: "")
+    private var byTV = false, wasTV = false, angleFrom = 0.0, angleTurn = 1, angleSaid = ""
+
+    func setAngle(_ a: ViewingAngle) { q.async { self.angle = a; self.angleTurn += 1; self.shareAngle(changed: true) } }
+
+    /// The person matched the TV to their seat, or switched the result on or off, with the TV remote.
+    var onSeat: ((ViewingAngle) -> Void)?
+    /// Opens the matching on the TV.
+    func askSeat() { q.async { self.seatAsk += 1; for l in self.links.values { l.send(Data([0, 0, 0, 0, 0, 0, 2])) } } }
+
+    /// Changes the picture mode on every TV that is open: auto, quick or smooth. The TV remembers it, like a choice in its own menu.
+    func askMode(_ m: String) { q.async { self.modeAsk = (self.modeAsk.n + 1, m); for l in self.links.values { l.send(Data([0, 0, 0, 0, 0, 0, 2])) } } }
+
+    private func seat(_ query: String, _ ip: String) {
+        var a = angle
+        for part in query.split(separator: "&") {
+            if part.hasPrefix("p=") { let v = part.dropFirst(2).split(separator: ",").compactMap { Double($0) }; guard ViewingAngle.valid(v) else { return logLine("Seat match refused: \(v)") }; a.seat = v }
+            if part.hasPrefix("on=") { a.on = part == "on=1" }
+        }
+        logLine("Seat match from \(ip): \(a.on ? "on" : "off") \((a.seat ?? []).map { String(Int($0)) }.joined(separator: " ")) for \(ViewingAngle.marks.map { String(Int($0)) }.joined(separator: " "))")
+        guard a.seat != nil else { return }
+        setAngle(a); onSeat?(a)
+    }
+
+    // The TVs draw the mouse pointer themselves when all of them can; otherwise it stays in the picture.
+    private lazy var pointer = PointerFeed(place: { [demo = settings.mouseDemo] in
+        demo ? MouseWatch.demo(ProcessInfo.processInfo.systemUptime).place : CGEvent(source: nil)?.location
+    }, view: { [weak self] in self?.pipeline.view() ?? .init(screen: .zero, picture: .zero) })
+    private var pointerApart = false, pointerBusy = false
+
+    private func sharePointer() {
+        guard !pointerBusy else { return }
+        let now = ProcessInfo.processInfo.systemUptime, drawing = links.values.filter(\.pointer), ips = Set(drawing.map(\.ip))
+        let apart = !drawing.isEmpty && drawing.count == links.count && seenAt.allSatisfy { now - $0.value > 13 || ips.contains($0.key) }
+        func feed() { pointer.set(pointerApart ? Dictionary(uniqueKeysWithValues: links.values.filter(\.pointer).map { ($0.id, $0.point) }) : [:]) }
+        guard apart != pointerApart else { return feed() }
+        pointerBusy = true
+        pipeline.setCursor(!apart) { ok in
+            self.q.async {
+                self.pointerBusy = false
+                guard ok else { return }
+                self.pointerApart = apart
+                let v = self.pipeline.view()
+                logLine("Pointer: " + (apart ? "drawn by the TV" : "part of the picture") + ", screen \(Int(v.screen.width)) x \(Int(v.screen.height)) at \(Int(v.picture.minX)),\(Int(v.picture.minY)) size \(Int(v.picture.width)) x \(Int(v.picture.height))")
+                feed()
+            }
+        }
+    }
+
+    private func shareAngle(changed: Bool = false) {
+        let now = ProcessInfo.processInfo.systemUptime, live = seenAt.filter { now - $0.value < 13 }.keys
+        let tv = angle.active && !live.isEmpty && live.allSatisfy { angleCan[$0] == true }
+        guard changed || tv != byTV else { return }
+        if tv != byTV {
+            // Say so first, and from which moment of the film, so that no picture is corrected twice or not at all.
+            (wasTV, byTV) = (byTV, tv); angleTurn += 1; angleFrom = pipeline.film(now + 0.13)       // picture labels run 0.02 s early
+            let a = angle.active && !tv
+            q.asyncAfter(deadline: .now() + 0.15) { if self.byTV == tv { var x = self.angle; x.on = a && x.on; self.pipeline.setAngle(x) } }
+        } else if !tv || !angle.active { pipeline.setAngle(angle) }
+        for l in links.values { l.send(Data([0, 0, 0, 0, 0, 0, 2])) }       // ask for the news now
+        let text = !angle.active ? "" : tv ? "The TV does this work." : "This Mac does this work."
+        if text != angleSaid { angleSaid = text; logLine("Viewing angle: " + (text.isEmpty ? "off" : text)); onAngleWork?(text) }
+    }
+
+    private func angleNews(_ ip: String) -> [String: Any] {
+        guard angle.active else { return ["n": angleTurn, "text": angle.text, "ask": seatAsk, "modeN": modeAsk.n, "mode": modeAsk.mode] }
+        return ["n": angleTurn, "text": angle.text, "ask": seatAsk, "modeN": modeAsk.n, "mode": modeAsk.mode, "curve": angle.curve.map { (Double($0) * 1e4).rounded() / 1e4 }, "raw": byTV, "was": wasTV, "from": angleFrom,
+                "can": angleCan[ip].map { $0 ? 1 : -1 } ?? 0]
+    }
+
+    /// Tells this Mac apart from others on the network, also when its address changes.
+    static let macID: String = {
+        if let id = UserDefaults.standard.string(forKey: "macID") { return id }
+        let id = UUID().uuidString; UserDefaults.standard.set(id, forKey: "macID"); return id
+    }()
+    static let macName = Host.current().localizedName ?? "Mac"
+
+    /// The app icon as PNG, for TVs that can put this page on their home screen.
+    private static var icons: [Int: Data] = [:]
+    private static func icon(_ size: Int) -> Data? {
+        if let d = icons[size] { return d }
+        let out = NSMutableData()
+        guard let u = Bundle.main.url(forResource: "TellyBeamIcon", withExtension: "icns"), let src = CGImageSourceCreateWithURL(u as CFURL, nil) else { return nil }
+        let best = (0..<CGImageSourceGetCount(src)).max { a, b in
+            func w(_ i: Int) -> Int { ((CGImageSourceCopyPropertiesAtIndex(src, i, nil) as? [CFString: Any])?[kCGImagePropertyPixelWidth] as? Int) ?? 0 }; return w(a) < w(b) } ?? 0
+        guard let img = CGImageSourceCreateThumbnailAtIndex(src, best, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: size] as CFDictionary),
+              let to = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(to, img, nil)
+        guard CGImageDestinationFinalize(to) else { return nil }
+        icons[size] = out as Data; return out as Data
+    }
+
+    func start() async throws {
+        pipeline.onVideo = { [weak self] f in self?.q.async { self?.video(f) } }
+        pipeline.onAudio = { [weak self] aac, t in self?.q.async { self?.audio(aac, t) } }
+        pipeline.onPicture = { [weak self] pb, new in self?.q.async { self?.picture(pb, new) } }
+        pipeline.onCapture = { [weak self] pb in self?.q.async { self?.captured(pb) } }
+        if settings.audio { pipeline.onPCM = { [weak self] d, t in self?.q.async { self?.sound(d, t) } } }
+        pipeline.onFailure = { [weak self] in self?.onEnded?($0) }
+        var port: UInt16 = 0
+        for p: UInt16 in settings.port != 0 ? [settings.port] : [8080, 8090, 8888, 0] where port == 0 {
+            // Just after a stop, macOS can hold the port a little longer; wait for it, so the address stays the same.
+            for _ in 0..<(p == 0 || Self.inUse(p) ? 1 : 12) where port == 0 {
+                do { port = try await listen(p) } catch {
+                    logLine("Port \(p): \(error)")
+                    if p != 0, !Self.inUse(p) { try await Task.sleep(nanoseconds: 500_000_000) }
+                }
+            }
+        }
+        guard port != 0 else { throw CastError("Could not open a port for the web page.") }
+        guard let ip = Net.localIP(toward: "192.0.2.1") ?? Net.interfaceIPs().first else { throw CastError("Not connected to a network.") }
+        url = "http://\(ip):\(port)" + (settings.pageCode ? "/\(code)" : "")
+        try await pipeline.start()
+    }
+
+    func stop() async {
+        await pipeline.stop()
+        q.sync {
+            listener?.cancel(); listener = nil
+            viewers.values.forEach { $0.c.forceCancel() }     // frees the port at once for the next start
+            viewers = [:]
+        }
+    }
+
+    private static func inUse(_ p: UInt16) -> Bool {
+        let s = socket(AF_INET, SOCK_STREAM, 0)
+        guard s >= 0 else { return false }
+        defer { close(s) }
+        var a = sockaddr_in()
+        a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); a.sin_family = sa_family_t(AF_INET)
+        a.sin_port = p.bigEndian; a.sin_addr.s_addr = inet_addr("127.0.0.1")
+        return withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } } == 0
+    }
+
+    private func listen(_ p: UInt16) async throws -> UInt16 {
+        // Take the same address again right after a stop, so an open TV page can reconnect, but never share a port in use.
+        if p != 0, Self.inUse(p) { throw CastError("Port \(p) is in use.") }
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        (params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options)?.noDelay = true
+        let l = p == 0 ? try NWListener(using: params) : try NWListener(using: params, on: NWEndpoint.Port(rawValue: p)!)
+        l.newConnectionHandler = { [weak self] in self?.accept($0) }
+        try await withCheckedThrowingContinuation { (k: CheckedContinuation<Void, Error>) in
+            var done = false
+            l.stateUpdateHandler = { st in
+                guard !done else { return }
+                switch st {
+                case .ready: done = true; k.resume()
+                case .failed(let e): done = true; k.resume(throwing: e)
+                case .cancelled: done = true; k.resume(throwing: CancellationError())
+                default: break
+                }
+            }
+            l.start(queue: q)
+        }
+        listener = l
+        return l.port?.rawValue ?? 0
+    }
+
+    // MARK: requests
+
+    private func accept(_ c: NWConnection) {
+        let v = Viewer(c), id = ObjectIdentifier(v)
+        viewers[id] = v
+        c.stateUpdateHandler = { [weak self, weak v] st in
+            switch st {
+            case .failed, .cancelled:
+                self?.viewers[id] = nil
+                self?.waitingSegments.removeAll { $0.v === v }
+                self?.waitingPictures.removeAll { $0.v === v }
+                self?.waitingSound.removeAll { $0.v === v }
+                self?.waitingAAC.removeAll { $0.v === v }
+                if self?.links.removeValue(forKey: id) != nil { self?.sharePointer() }
+            default: break
+            }
+        }
+        c.start(queue: q)
+        read(v, Data())
+    }
+
+    private func read(_ v: Viewer, _ acc: Data) {
+        v.c.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] d, _, eof, err in
+            let buf = acc + (d ?? Data())
+            if let r = buf.range(of: Data("\r\n\r\n".utf8)) { self?.respond(v, String(decoding: buf[..<r.lowerBound], as: UTF8.self)) }
+            else if eof || err != nil || buf.count > 16384 { v.c.cancel() }
+            else { self?.read(v, buf) }
+        }
+    }
+
+    private func reply(_ v: Viewer, _ status: String, _ type: String, _ body: String) { reply(v, status, type, Data(body.utf8)) }
+
+    private func reply(_ v: Viewer, _ status: String, _ type: String, _ body: Data, _ extra: String = "", store: Bool = false) {
+        let h = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\n\(extra)Cache-Control: \(store ? "max-age=31536000" : "no-store")\r\nReferrer-Policy: no-referrer\r\nConnection: keep-alive\r\n\r\n"
+        v.c.send(content: Data(h.utf8) + body, completion: .contentProcessed { _ in })
+        read(v, Data())
+    }
+
+    private func respond(_ v: Viewer, _ request: String) {
+        let first = (request.components(separatedBy: "\r\n").first ?? "").split(separator: " ")
+        guard first.count > 1, first[0] == "GET" else { return reply(v, "405 Method Not Allowed", "text/plain", "") }
+        let target = first[1].split(separator: "?", maxSplits: 1)
+        var parts = (target.first ?? "").split(separator: "/").map(String.init)
+        let ip = Net.ipv4(v.c.endpoint) ?? "?"
+        // A page saved on a TV looks for Macs that cast. It learns a name, nothing else, and only pages from this kind of network may ask.
+        if parts.first == "who" {
+            let from = request.components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix("origin:") }?.dropFirst(7).trimmingCharacters(in: .whitespaces) ?? ""
+            let host = from.hasPrefix("http://") ? String(from.dropFirst(7).split(separator: ":").first ?? "") : ""
+            let b = IPv4Address(host).map { Array($0.rawValue) } ?? [0, 0]
+            let near = b[0] == 10 || b[0] == 127 || b[0] == 192 && b[1] == 168 || b[0] == 172 && (16...31).contains(b[1]) || b[0] == 169 && b[1] == 254
+            guard near || from.isEmpty else { return reply(v, "403 Forbidden", "text/plain", "") }
+            return reply(v, "200 OK", "application/json", (try? JSONSerialization.data(withJSONObject: ["tellybeam": 1, "castmirror": 1, "id": Self.macID, "name": Self.macName])) ?? Data(), from.isEmpty ? "" : "Access-Control-Allow-Origin: \(from)\r\n")
+        }
+        if !settings.pageCode {
+            // Without a code, refuse host names, so a web site cannot point its own name here and read the screen.
+            let host = request.components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix("host:") }?.dropFirst(5).trimmingCharacters(in: .whitespaces) ?? ""
+            guard host.isEmpty || IPv4Address(String(host.split(separator: ":").first ?? "")) != nil else { return reply(v, "403 Forbidden", "text/plain", "Use the address shown on the Mac.") }
+            if let p = parts.first, p.count == 4, Int(p) != nil { parts.removeFirst() }     // an address saved with an old code
+            if parts.first != "favicon.ico" { parts.insert(code, at: 0) }
+        }
+        guard let given = parts.first else { return reply(v, "200 OK", "text/html; charset=utf-8", codePage) }
+        if given == "favicon.ico" { return reply(v, "404 Not Found", "text/plain", "") }
+        // Four digits are easy on a TV remote, so limit guessing instead of lengthening the code.
+        guard badTries[ip, default: []].count < 10 else { return reply(v, "403 Forbidden", "text/plain", "Too many wrong codes. Restart casting on the Mac.") }
+        guard given == code else {
+            badTries[ip, default: []].insert(String(given.prefix(20)))      // a saved page asks several times with the same old code
+            return reply(v, "404 Not Found", "text/html; charset=utf-8", codePage)
+        }
+        if let what = parts.dropFirst().first, what != "app.appcache", what != "note" { seenAt[ip] = ProcessInfo.processInfo.systemUptime }
+        switch parts.dropFirst().first {
+        case "app.appcache" where !settings.pageCode:
+            reply(v, "200 OK", "text/cache-manifest", Data("CACHE MANIFEST\n# \(pageVersion)\nNETWORK:\n*\n".utf8))
+        case "app.webmanifest":
+            let icons = [192, 512].map { ["src": "icon.png?\($0)", "sizes": "\($0)x\($0)", "type": "image/png"] }
+            let about: [String: Any] = ["name": "TellyBeam", "short_name": "TellyBeam", "start_url": "./", "scope": "./", "display": "fullscreen", "orientation": "landscape",
+                                        "background_color": "#000000", "theme_color": "#000000", "icons": icons]
+            reply(v, "200 OK", "application/manifest+json", (try? JSONSerialization.data(withJSONObject: about)) ?? Data())
+        case "icon.png":
+            guard let d = Self.icon(target.count > 1 && target[1] == "512" ? 512 : 192) else { return reply(v, "404 Not Found", "text/plain", "") }
+            reply(v, "200 OK", "image/png", d, store: true)
+        case "seat":
+            seat(target.count > 1 ? String(target[1]) : "", ip)
+            reply(v, "204 No Content", "text/plain", "")
+        case "hi":
+            let h = health[ip], now = ProcessInfo.processInfo.systemUptime
+            let p = Quality.pictures[pictureLevel]
+            let info: [String: Any] = ["v": pageVersion, "live": now - lastPicture < 3,
+                                       "tip": h.map { Advice.tip($0, Advice.radio()) } ?? "",
+                                       "why": h.map { "\($0.limit)" } ?? "none",
+                                       "mac": Self.macID, "macName": Self.macName,
+                                       "ext": settings.extended, "angle": angleNews(ip),
+                                       "late": behind[ip].map { ($0 + 0.02) } ?? 0,
+                                       "q": h?.quick == true ? "\(p.width * 9 / 16)p while moving, \(Quality.sharp(pictureLevel).width * 9 / 16)p when still" : quality.text,
+                                       "net": Int((h?.kbps ?? 0) / 1000),
+                                       "app": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "",
+                                       "cpu": cpu(), "enc": quality.text,
+                                       "moving": "\(p.width * 9 / 16)p at \(Int(p.quality * 100))%",
+                                       "link": (links.values.first { $0.ip == ip }?.rate ?? 0) * 8 / 1e6]
+            reply(v, "200 OK", "application/json", (try? JSONSerialization.data(withJSONObject: info)) ?? Data())
+        case nil:
+            let agent = request.components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix("user-agent:") } ?? ""
+            logLine("Page opened by \(ip) \(agent.prefix(200))")
+            angleCan[ip] = nil
+            // The TV keeps the page, so that it opens when the Mac is off or has moved. It asks for the current version by itself, see fresh().
+            let page = viewerPage.replacingOccurrences(of: "@V@", with: pageVersion)
+                .replacingOccurrences(of: "@M@", with: settings.pageCode ? "" : " manifest=\"/app.appcache\"")
+                .replacingOccurrences(of: "@B@", with: settings.pageCode ? "/\(code)" : "")
+            reply(v, "200 OK", "text/html; charset=utf-8", Data(page.utf8), store: true)
+        case "seg":
+            lastSegment = Date()
+            if !videoOn { videoOn = true; ring = []; pipeline.setVideo(true) }
+            let args = (target.count > 1 ? target[1] : "").split(separator: "&").map(String.init)
+            func arg(_ k: String) -> String? { args.first { $0.hasPrefix(k + "=") }.map { String($0.dropFirst(k.count + 1)) } }
+            waitingSegments.append(Wait(v: v, from: args.first.flatMap { Int($0) } ?? 0, base: arg("b").flatMap(Double.init) ?? 0,
+                                        frames: min(max(arg("n").flatMap { Int($0) } ?? 3, 1), 60), sound: arg("a") != "0",
+                                        whole: arg("k") == "1", split: arg("s") == "1", shift: min(max((arg("o").flatMap(Double.init) ?? 0) / 1000, -0.4), 0.4)))
+            serveSegments()
+        case "frame":
+            // The viewer asks for pictures as old as its sound, so that the two match.
+            let a = (target.count > 1 ? target[1] : "").split(separator: "&").map(String.init)
+            func f(_ k: String) -> String? { a.first { $0.hasPrefix(k + "=") }.map { String($0.dropFirst(k.count + 1).prefix(12)) } }
+            let now = ProcessInfo.processInfo.systemUptime, id = f("id") ?? ip
+            if now - askedPicture > 2, dirty { jpegs = [] }     // out of date
+            askedPicture = now
+            // The next request means the last picture is on the TV.
+            if var t = trips[id], t.sentAt > 0 {
+                if !t.sharp { t.total += min(now - t.sentAt, 1); t.count += 1 }
+                t.sentAt = 0
+                if t.count >= 40 {
+                    behind[ip] = t.total / 40
+                    health[ip, default: Health()].pictures(seconds: t.total / 40)
+                    logLine(String(format: "Quick mode: a picture takes %.0f ms to show", t.total / 40 * 1000))
+                    t.total = 0; t.count = 0
+                    adapt()
+                }
+                trips[id] = t
+            }
+            waitingPictures.append((v, min(max((f("d").flatMap(Double.init) ?? 0) / 1000, 0), 1.2), id, now))
+            servePictures()
+        case "ws":
+            func header(_ k: String) -> String { request.components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix(k + ":") }?.dropFirst(k.count + 1).trimmingCharacters(in: .whitespaces) ?? "" }
+            // Browsers let any web site open a socket here, so accept only our own page.
+            guard !header("sec-websocket-key").isEmpty, header("origin") == "http://" + header("host") else { return reply(v, "403 Forbidden", "text/plain", "") }
+            v.c.send(content: Data("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(WebSocket.accept(header("sec-websocket-key")))\r\n\r\n".utf8), completion: .contentProcessed { _ in })
+            let id = ObjectIdentifier(v)
+            links[id] = QuickLink(id, ip, squares: cols * rows) { [weak v] d in v?.c.send(content: WebSocket.frame(d), completion: .contentProcessed { _ in }) }
+            links[id]!.point = { [weak v] d, done in if let v { v.c.send(content: WebSocket.frame(d), completion: .contentProcessed { _ in done() }) } }
+            listenTo(v, Data())
+            pump()
+        case "aac":     // sound for TVs whose Web Audio does not start
+            guard settings.audio else { return reply(v, "404 Not Found", "text/plain", "") }
+            let a = (target.count > 1 ? target[1] : "").split(separator: "&")
+            waitingAAC.append((v, a.first.flatMap { Int($0) } ?? 0, a.count > 1 ? Int(a[1]) ?? 0 : 0))
+            serveAAC()
+        case "pcm":
+            guard settings.audio else { return reply(v, "404 Not Found", "text/plain", "") }
+            waitingSound.append((v, Int(target.count > 1 ? target[1].split(separator: "&").first ?? "" : "") ?? 0))
+            serveSound()
+        case "note":
+            let note = (target.count > 1 ? String(target[1]) : "").removingPercentEncoding ?? ""
+            logLine("Viewer \(ip): \(note.filter { $0.isASCII && !$0.isNewline }.prefix(400))")
+            watch(note, ip)
+            reply(v, "204 No Content", "text/plain", "")
+        default: reply(v, "404 Not Found", "text/plain", "")
+        }
+    }
+
+    /// Turns the viewer's own reports into one line for the app window.
+    private func watch(_ note: String, _ ip: String) {
+        defer { adapt() }
+        if note.hasPrefix("angle: ") { angleCan[ip] = note.hasPrefix("angle: tv ok"); shareAngle() }
+        if note.hasPrefix("catching up") { health[ip, default: Health()].fellBehind() }
+        if note.hasPrefix("simple mode: every way") { health[ip, default: Health()].gaveUpOnVideo() }
+        if note.hasPrefix("screen "), let w = note.split(separator: " ").dropFirst().first.flatMap({ Int($0) }), w < 1200 { health[ip, default: Health()].smallScreen() }
+        let words = note.split(separator: " ")
+        func after(_ w: String) -> Double? { words.firstIndex(of: Substring(w)).flatMap { $0 + 1 < words.count ? Double(words[$0 + 1]) : nil } }
+        if note.hasPrefix("auto: ") {
+            if note == "auto: off" { autoOn.remove(ip) } else { autoOn.insert(ip); show("TV connected. Auto. " + (note == "auto: quick" ? "Quick mode." : "Smooth video.")) }
+        }
+        let a = autoOn.contains(ip) ? "Auto. " : ""
+        if note.hasPrefix("way "), let at = after("at"), let f = latest {
+            let behind = max(0, f.time - at)
+            let d = (words.firstIndex(of: "dropped").map { words[$0 + 1] } ?? "").split(separator: "/").compactMap { Double($0) }
+            health[ip, default: Health()].smooth(kbps: after("kbps") ?? 0, waits: Int(after("waits") ?? 0), dropped: d.count == 2 && d[1] > 200 ? d[0] / d[1] : 0)
+            logLine(String(format: "Total delay about %.2f s", behind))
+            show(String(format: "TV connected. \(a)Smooth video: %.1f s behind, plus the TV's own delay.", behind))
+        } else if note.hasPrefix("pictures "), let n = after("pictures") {
+            health[ip, default: Health()].stillWatching()
+            let b = behind[ip].map { String(format: ": about %.2f s behind", $0 + 0.02) } ?? ""
+            show("TV connected. \(a)Quick mode\(b), \(Int(n.rounded())) updates a second.")
+        } else if note.hasPrefix("problem") { show("TV connected. Trying another way to play the video...") }
+    }
+
+    /// One encoder serves everyone, so the viewer with the most trouble decides.
+    private func adapt() {
+        let now = Date(), active = health.values.filter { now.timeIntervalSince($0.seen) < 25 }
+        if let l = active.filter({ !$0.quick }).map(\.level).max(), Quality.at(l, still: still) != quality {
+            quality = Quality.at(l, still: still)
+            logLine("Quality now \(quality.text)")
+            pipeline.setQuality(quality)
+        }
+        if let l = active.filter(\.quick).map(\.picture).max(), l != pictureLevel {
+            pictureLevel = l
+            logLine("Pictures now \(Quality.pictures[l].width) wide")
+        }
+    }
+
+    private func show(_ s: String) {
+        lastViewer = Date()
+        if s != status { status = s; onStatus?(s) }
+    }
+
+    /// Runs with the frame clock: stop encoding for nobody, and notice when the TV leaves.
+    private func housekeeping() {
+        let now = ProcessInfo.processInfo.systemUptime
+        shareAngle()
+        sharePointer()
+        if now - changedAt >= 5 {
+            // Judge the screen over 5 s, and change our mind only after 15 s, as a new size briefly interrupts the TV.
+            let calm = Double(pipeline.takeChanges()) / max(5, min(now - changedAt, 60)) < 6
+            changedAt = now
+            if calm == still { otherSince = nil } else if let o = otherSince { if now - o >= 10 { still = calm; otherSince = nil; adapt() } } else { otherSince = now }
+        }
+        if videoOn, waitingSegments.isEmpty, -lastSegment.timeIntervalSinceNow > 5 { videoOn = false; pipeline.setVideo(false) }
+        if !status.isEmpty, -lastViewer.timeIntervalSinceNow > 25 { status = ""; onStatus?("") }
+    }
+
+    // MARK: media
+
+    private func add(key: Bool, video: Bool, _ time: Double, _ d: [UInt8]) {
+        ring.append((nextSeq, key, video, time, d))
+        nextSeq += 1
+        if ring.count > 600 { ring.removeFirst(100) }
+    }
+
+    private func video(_ f: Pipeline.VideoFrame) {
+        if f.sps != sps {
+            // Viewers start afresh with the new picture size.
+            if !sps.isEmpty { ring = []; sizeSeq = nextSeq }
+            sps = f.sps
+        }
+        latest = f
+        add(key: f.key, video: true, f.time, f.avcc)
+        serveSegments()
+    }
+
+    private func audio(_ aac: [UInt8], _ time: Double) {
+        guard time >= 0 else { return }
+        lastAudio = Date()
+        self.aac.append((aacNext, aac, time)); aacNext += 1
+        if self.aac.count > 200 { self.aac.removeFirst(50) }
+        serveAAC()
+        add(key: true, video: false, time, aac)
+    }
+
+    private func serveSegments() {
+        guard let f = latest, !waitingSegments.isEmpty else { return }
+        let keys = ring.indices.filter { ring[$0].key && ring[$0].video }
+        waitingSegments.removeAll { w in
+            let least = max(1, w.frames * quality.fps / 30)
+            if w.from != 0, abs(w.from) < sizeSeq { reply(w.v, "409 Conflict", "text/plain", ""); return true }
+            var start = ring.firstIndex { $0.seq >= abs(w.from) }
+            var sound = w.from > 0, base = w.base      // a negative position marks a viewer that joined without sound
+            // New, or about 4 s behind: restart from the newest keyframe.
+            let fresh = w.from == 0 || w.from > nextSeq || abs(w.from) < (ring.first?.seq ?? 0) || nextSeq - abs(w.from) > 300
+            if fresh {
+                guard let keyAt = w.whole ? keys.last(where: { k in ring[k..<keys.last!].filter { $0.video }.count >= least }) : keys.last else { return false }
+                if !w.whole, ring.count - keyAt > 40 { pipeline.requestKeyframe(); return false }
+                start = keyAt
+                if w.from == 0 {    // tracks and time base cannot change later
+                    // Sound that is far behind the picture would never arrive in time: start without it rather than wait forever.
+                    let heard = ring.last { !$0.video }?.time ?? -9
+                    sound = w.sound && settings.audio && -lastAudio.timeIntervalSinceNow < 1 && heard + w.shift > ring[keyAt].time
+                    base = ring[keyAt].time
+                }
+            }
+            guard let start else { return false }
+            var stop = ring.count
+            if w.whole {
+                guard let k = keys.last, k > start else { return false }     // everything complete so far
+                stop = k
+            }
+            let part = ring[start..<stop], pictures = part.filter { $0.video }, from = ring[start].time
+            // Sound reaches us slightly ahead of its picture, so a fresh start also takes what came just before.
+            let sounds = (fresh ? ring[..<stop] : part).filter { !$0.video && $0.time + w.shift >= (fresh ? from : base) }
+            guard pictures.count >= least, !sound || !sounds.isEmpty else { return false }
+
+            var frames: [FMP4.Sample] = []
+            for (i, p) in pictures.enumerated() {
+                let d = i + 1 < pictures.count ? pictures[i + 1].time - p.time : 1 / Double(quality.fps)
+                frames.append(.init(data: p.data, duration: Int((d * 90000).rounded()), key: p.key))
+            }
+            let vrun = FMP4.Run(track: 1, time: Int64(((pictures[0].time - base) * 90000).rounded()), samples: frames)
+            let arun = sound ? FMP4.Run(track: 2, time: Int64(((sounds[0].time + w.shift - base) * 48000).rounded()),
+                                        samples: sounds.map { .init(data: $0.data, duration: 1024, key: true) }) : nil
+            func header(_ v: Bool, _ a: Bool) -> [UInt8] {
+                fresh ? FMP4.initSegment(sps: f.sps, pps: f.pps, width: quality.width, height: quality.height, video: v, audio: a) : []
+            }
+            let next = ring[stop - 1].seq + 1
+            var body: [UInt8], first: Int
+            if w.split {
+                body = header(true, false) + mp4.fragment([vrun])
+                first = body.count
+                if let arun { body += header(false, true) + mp4.fragment([arun]) }
+            } else {
+                body = header(true, sound) + mp4.fragment([vrun] + (arun.map { [$0] } ?? []))
+                first = body.count
+            }
+            reply(w.v, "200 OK", "video/mp4", Data(body), "X-Angle: \(angleTurn)\r\nX-Next: \(sound ? next : -next)\r\nX-Base: \(base)\r\nX-Split: \(first)\r\nX-Seconds: \(Double(pictures.count) / Double(quality.fps))\r\nX-Codecs: \(FMP4.codecs(sps: f.sps, audio: sound))\r\n")
+            return true
+        }
+    }
+
+    private func sound(_ d: Data, _ end: Double) {
+        pcmFilm = end
+        pcm.append(d)
+        pcmEnd += d.count
+        d.withUnsafeBytes { if $0.bindMemory(to: Int16.self).contains(where: { abs(Int32($0)) > 30 }) { loudAt = ProcessInfo.processInfo.systemUptime } }
+        // Note how loud the Mac's sound is, to tell a silent capture from a silent TV.
+        d.withUnsafeBytes { for x in $0.bindMemory(to: Int16.self) { peak = max(peak, abs(Int32(x))) } }
+        levelBytes += d.count
+        if levelBytes >= 1_920_000 {    // 10 s
+            if !viewers.isEmpty { logLine("Mac sound, last 10 s: " + (peak < 10 ? "silent" : String(format: "peak %.0f dB", 20 * log10(Double(peak) / 32768)))) }
+            peak = 0; levelBytes = 0
+        }
+        if pcm.count > 400_000 { pcm = Data(pcm.suffix(192_000)) }     // keep at least 1 s
+        serveSound()
+    }
+
+    /// Plain sound for the simple mode, about 100 ms at a time.
+    private func serveSound() {
+        waitingSound.removeAll { w in
+            let piece = 19_200
+            let from = w.from <= 0 || w.from > pcmEnd || pcmEnd - w.from > 150_000 ? max(pcmEnd - piece, pcmEnd - pcm.count) : w.from
+            guard pcmEnd - from >= piece else { return false }
+            reply(w.v, "200 OK", "application/octet-stream", Data(pcm.suffix(pcmEnd - from)), "X-Next: \(pcmEnd)\r\nX-Film: \(pcmFilm)\r\n")
+            return true
+        }
+    }
+
+    // MARK: quick mode
+
+    private func listenTo(_ v: Viewer, _ acc: Data) {
+        v.c.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self, weak v] d, _, eof, err in
+            guard let self, let v else { return }
+            var buf = acc + (d ?? Data())
+            guard let messages = WebSocket.take(&buf), !eof, err == nil else { return v.c.cancel() }
+            for m in messages {
+                switch m.opcode {
+                case 1:
+                    let id = ObjectIdentifier(v), text = String(decoding: m.body, as: UTF8.self)
+                    if text == "pointer", let l = self.links[id] { l.pointer = true; self.sharePointer() }
+                    else if text == "auto", let l = self.links[id] { l.auto = true; self.tell(l) }
+                    else if text == "pause", let l = self.links[id] {       // smooth video has taken over
+                        l.paused = true
+                        if self.mouse.quick { self.tell(l) }                // the mouse moved in the meantime
+                    } else if let n = UInt32(text.dropFirst()) { self.landed(id, n) }
+                case 8: return v.c.cancel()
+                case 9: v.c.send(content: WebSocket.frame(m.body, opcode: 10), completion: .contentProcessed { _ in })
+                default: break
+                }
+            }
+            self.listenTo(v, buf)
+        }
+    }
+
+    /// The viewer has shown a message: learn from the time it took, and send what is next.
+    private func landed(_ id: ObjectIdentifier, _ n: UInt32) {
+        guard let l = links[id], let i = l.flying.firstIndex(where: { $0.id == n }) else { return }
+        let now = ProcessInfo.processInfo.systemUptime, m = l.flying[i], t = min(now - m.at, 2)
+        l.flying.removeSubrange(0...i)
+        l.trip = l.trip == 0 ? t : l.trip * 0.9 + t * 0.1
+        behind[l.ip] = l.trip
+        if m.bytes > 30_000 { l.rate = l.rate * 0.8 + Double(m.bytes) / max(t, 0.005) * 0.2 }
+        // One late picture is enough to go lighter right away; going back up takes several quick ones.
+        if m.bytes > 20_000, m.at > l.dropAt {
+            if t > 0.12 { l.dropAt = now; l.fast = 0; if l.drop < 3 { l.drop += 1 } }
+            else if t < 0.06 { l.fast += 1; if l.fast >= 10 { l.fast = 0; l.drop = max(0, l.drop - 1) } }
+        }
+        if m.whole {
+            l.large.total += t; l.large.count += 1
+            if l.large.count >= 15 {
+                let mean = l.large.total / Double(l.large.count)
+                health[l.ip, default: Health()].pictures(seconds: mean)
+                logLine(String(format: "Quick mode: big changes take %.0f ms, all changes %.0f ms, %.1f Mbps", mean * 1000, l.trip * 1000, l.rate * 8 / 1e6))
+                l.large = (0, 0)
+                adapt()
+            }
+        }
+        pump(l)
+    }
+
+    /// Auto mode: follow the mouse on the screen that is being cast.
+    private func follow(_ now: Double) {
+        guard links.values.contains(where: \.auto) else { return }
+        motion.removeAll { now - $0 > 2 }
+        let i = settings.mouseDemo ? MouseWatch.demo(now) : MouseWatch.read(settings.displayID)
+        guard mouse.update(now, i, playing: motion.count >= 12) else { return }
+        logLine("Auto: " + (mouse.quick ? "mouse in use, going quick" : "watching, going smooth"))
+        for l in links.values where l.auto { tell(l) }
+    }
+
+    /// Tells an auto viewer what to show. After a pause it gets the whole screen at once, without being asked.
+    private func tell(_ l: QuickLink) {
+        l.send(Data([0, 0, 0, 0, 0, 0, mouse.quick ? 1 : 0]))
+        guard mouse.quick, l.paused else { return }
+        l.paused = false; l.video = 0; l.flying = []
+        l.dirty = l.dirty.map { _ in true }
+        pump(l)
+    }
+
+    private func captured(_ pb: CVPixelBuffer) {
+        defer { screen = pb }
+        guard !links.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        var marks = [Bool](repeating: false, count: cols * rows)
+        if screen == nil || !Tiles.diff(screen!, pb, cols: cols, rows: rows, into: &marks) { marks = marks.map { _ in true } }
+        let n = marks.reduce(0) { $0 + ($1 ? 1 : 0) }
+        guard n > 0 else { return }
+        if n * 25 > marks.count { motion.append(now) }      // enough for a small video, too much for a mouse or a cursor
+        Tiles.edges(pb, cols: cols, rows: rows, only: marks, into: &edges)
+        for l in links.values {
+            for i in marks.indices where marks[i] { l.dirty[i] = true; l.runs[i] = now - l.movedAt[i] < 0.1 ? l.runs[i] + 1 : 0; l.movedAt[i] = now }
+            l.changeAt = now
+            // Large areas that keep changing are a video or an animation, whose sound should match.
+            l.video = l.video * 0.95 + (n * 12 > marks.count ? 0.05 : 0)
+        }
+        screen = pb; screenAt = now
+        pump()
+    }
+
+    /// This app's share of one processor core since the last question, in percent.
+    private var cpuAt = 0.0, cpuUsed = 0.0, cpuShare = 0
+    private func cpu() -> Int {
+        var u = rusage(); getrusage(RUSAGE_SELF, &u)
+        let used = Double(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + Double(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - cpuAt > 0.8 { if cpuAt > 0 { cpuShare = Int(((used - cpuUsed) / (now - cpuAt) * 100).rounded()) }; (cpuAt, cpuUsed) = (now, used) }
+        return cpuShare
+    }
+
+    private func pump() { for l in links.values { pump(l) } }
+
+    private func pump(_ l: QuickLink) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard !l.paused else {
+            if now - l.lastSend > 2 { l.lastSend = now; l.send(Data(count: 6)) }
+            return
+        }
+        guard !l.busy, let pb = screen else { return }
+        let onWay = l.flying.reduce(0) { $0 + $1.bytes }
+        // Never queue much: whatever waits in the network is already old.
+        guard l.flying.count < 4, onWay < 24_000 || (l.flying.count < 2 && Double(onWay) < l.rate * 0.05) else { return }
+        var marks = l.dirty, sharp = true, scale = 1.0, grade = 0.85, whole = false
+        let count = marks.reduce(0) { $0 + ($1 ? 1 : 0) }
+        var calm: [Bool] = [], text: [Bool] = []
+        /// The given squares, those with the most text first, up to a number.
+        func first(_ room: Int, _ ok: (Int) -> Bool) -> [Bool] {
+            var out = [Bool](repeating: false, count: marks.count)
+            for i in marks.indices.filter(ok).sorted(by: { textFirst && edges[$0] != edges[$1] ? edges[$0] > edges[$1] : $0 < $1 }).prefix(room) { out[i] = true }
+            return out
+        }
+        if count > 0, now - l.polishAt > 0.25 {     // something keeps moving: still sharpen, bit by bit, what does not
+            calm = first(16) { l.soft[$0] && !l.dirty[$0] && now - l.movedAt[$0] > 0.5 }
+        }
+        if calm.contains(true) {
+            l.polishAt = now; marks = calm
+        } else if count > 0 {
+            if count * 10 > marks.count {       // much is moving: light now, sharp once it stops
+                let p = Quality.pictures[min(pictureLevel + l.drop, Quality.pictures.count - 1)]
+                (sharp, scale, grade, whole) = (false, Double(p.width) / 1920, p.quality, count * 3 > marks.count)
+                // Text that just appeared or is being typed goes out sharp at once, as much as fits; what keeps moving stays light.
+                if textFirst {
+                    let room = l.drop > 1 ? 0 : l.drop > 0 ? 16 : Int(min(max(l.rate * 0.04 / 2000, 24), 160))
+                    text = first(room) { l.dirty[$0] && l.runs[$0] < 3 && edges[$0] > 0.04 }
+                }
+            }
+        } else if l.flying.isEmpty, now - l.changeAt > (textFirst ? 0.09 : 0.2), l.soft.contains(true) {
+            // Sharpen in small portions, so that a new change never waits long.
+            marks = first(Int(min(max(l.rate * 0.06 / 900, 20), 510))) { l.soft[$0] }
+        } else {
+            if now - l.lastSend > 2 { l.lastSend = now; l.send(Data(count: 6)) }        // "still here"
+            return
+        }
+        // Light parts first and the sharp text on top of them, all in one message, so that nothing is ever shown half new.
+        let some = text.contains(true)
+        if some { for i in marks.indices where text[i] { marks[i] = false } }
+        let rects = Tiles.cover(marks, cols: cols, rows: rows).map { ($0, sharp) } + (some ? Tiles.cover(text, cols: cols, rows: rows).map { ($0, true) } : [])
+        for (r, good) in rects { for y in r.y..<r.y + r.h { for x in r.x..<r.x + r.w { l.dirty[y * cols + x] = false; l.soft[y * cols + x] = !good } } }
+        l.busy = true
+        let film = UInt32(max(0, pipeline.film(screenAt - 0.02) * 1000))      // labelled like the video, see tick()
+        let match = !l.auto && l.video > 0.4 && now - loudAt < 1, w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        jpegQ.async {
+            let key = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+            let image = CIImage(cvPixelBuffer: pb), space = CGColorSpace(name: CGColorSpace.sRGB)!
+            var body = Data(), n: UInt8 = 0
+            func put(_ v: Int, _ bytes: Int) { for i in 0..<bytes { body.append(UInt8(truncatingIfNeeded: v >> (8 * i))) } }
+            for (r, good) in rects {
+                let scale = good ? 1 : scale, grade = good ? 0.85 : grade
+                let x = r.x * Tiles.size, y = r.y * Tiles.size, rw = min(r.w * Tiles.size, w - x), rh = min(r.h * Tiles.size, h - y)
+                let out = CGRect(x: 0, y: 0, width: max(1, (Double(rw) * scale).rounded()), height: max(1, (Double(rh) * scale).rounded()))
+                let part = image.cropped(to: CGRect(x: x, y: h - y - rh, width: rw, height: rh)).clampedToExtent()
+                    .transformed(by: CGAffineTransform(translationX: CGFloat(-x), y: CGFloat(y + rh - h)))
+                    .transformed(by: CGAffineTransform(scaleX: out.width / CGFloat(rw), y: out.height / CGFloat(rh))).cropped(to: out)
+                guard let jpg = self.ci.jpegRepresentation(of: part, colorSpace: space, options: [key: grade]) else { continue }
+                put(x, 2); put(y, 2); put(rw, 2); put(rh, 2); put(jpg.count, 4)
+                body += jpg; n += 1
+            }
+            self.q.async {
+                l.busy = false
+                guard self.links[l.id] === l else { return }
+                guard Int(n) == rects.count else { l.dirty = l.dirty.map { _ in true }; return }
+                var d = Data(); let id = l.next
+                for i in 0..<4 { d.append(UInt8(truncatingIfNeeded: id >> (8 * UInt32(i)))) }
+                d.append(match ? UInt8(min(255, 1 + l.trip * 200)) : 0)     // its likely age on arrival, in 5 ms steps
+                ; d.append(n); d += body
+                for i in 0..<4 { d.append(UInt8(truncatingIfNeeded: film >> (8 * UInt32(i)))) }     // the TV waits for the sound of this moment
+                l.next += 1; l.lastSend = ProcessInfo.processInfo.systemUptime
+                l.flying.append((id, d.count, now, whole))
+                l.send(d)
+                self.pump(l)
+            }
+        }
+    }
+
+    /// AAC in small MP4 pieces, about 0.1 s each.
+    private func serveAAC() {
+        waitingAAC.removeAll { w in
+            guard let end = aac.last else { return false }
+            let last = end.n
+            let fresh = w.from <= 0 || w.from > last + 1 || w.from < aac[0].n, from = fresh ? max(aac[0].n, last - 9) : w.from
+            guard last - from >= 4 else { return false }
+            let base = w.from <= 0 ? from : w.base
+            let run = FMP4.Run(track: 2, time: Int64(from - base) * 1024, samples: aac.filter { $0.n >= from }.map { .init(data: $0.data, duration: 1024, key: true) })
+            let head = w.from <= 0 ? FMP4.initSegment(sps: [0, 66, 0, 30], pps: [0], width: 16, height: 16, video: false, audio: true) : []
+            reply(w.v, "200 OK", "audio/mp4", Data(head + mp4.fragment([run])), "X-Next: \(last + 1)\r\nX-Base: \(base)\r\nX-Film: \(end.time - Double(last - base) * 1024 / 48000)\r\n")
+            return true
+        }
+    }
+
+    /// For browsers without WebSocket: single JPEGs on request. Lighter ones while the screen changes, then a sharp one when it stops.
+    private func picture(_ pb: CVPixelBuffer, _ changed: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        lastPicture = now
+        housekeeping()
+        follow(now)
+        if changed { dirty = true; sharpened = false; changeAt = now }
+        pump()
+        servePictures()
+        guard now - askedPicture < 6, !jpegBusy else { return }
+        let sharp = !dirty && !sharpened && now - changeAt > 0.25
+        guard dirty || sharp else { return }
+        dirty = false
+        if sharp { sharpened = true }
+        jpegBusy = true
+        let p = sharp ? Quality.sharp(pictureLevel) : Quality.pictures[pictureLevel]
+        jpegQ.async {
+            let scale = CGFloat(p.width) / CGFloat(CVPixelBufferGetWidth(pb))
+            let img = CIImage(cvPixelBuffer: pb).transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            let key = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+            let jpg = self.ci.jpegRepresentation(of: img, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [key: p.quality])
+            self.q.async {
+                self.jpegBusy = false
+                guard let jpg else { return }
+                self.jpegCount += 1
+                self.jpegs.append((self.jpegCount, now, sharp, jpg))
+                while self.jpegs.count > 1, now - self.jpegs[0].time > 1.5 { self.jpegs.removeFirst() }
+                self.servePictures()
+            }
+        }
+    }
+
+    private func servePictures() {
+        let now = ProcessInfo.processInfo.systemUptime
+        waitingPictures.removeAll { w in
+            let delay = now - loudAt < 3 ? w.delay : 0      // nothing to match while the Mac is silent
+            guard let p = jpegs.last(where: { now - $0.time >= delay }) else { return false }
+            guard p.n != served[w.id] , p.n > served[w.id, default: 0] || now - w.since > 2.5 else {
+                // Nothing new: answer now and then anyway, so the viewer knows the Mac is there.
+                guard now - w.since > 2.5 else { return false }
+                reply(w.v, "200 OK", "image/jpeg", p.data)
+                return true
+            }
+            if trips.count > 200 { trips = [:] }
+            var t = trips[w.id] ?? (0, false, 0, 0)
+            t.sentAt = now; t.sharp = p.sharp
+            trips[w.id] = t
+            if served.count > 200 { served = [:] }
+            served[w.id] = p.n
+            reply(w.v, "200 OK", "image/jpeg", p.data)
+            return true
+        }
+    }
+}
+
+private let codePage = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TellyBeam</title>
+<style>html{font-size:5.2083vw;-webkit-text-size-adjust:100%}@media(min-aspect-ratio:16/9){html{font-size:9.259vh}}@media(max-aspect-ratio:1/1){html{font-size:12.5vw}}body{margin:0;background:#111;color:#eee;font:.38rem sans-serif;text-align:center;padding-top:18vh}input,button{font-size:.52rem;padding:.14rem;margin:.06rem;width:2.6rem;box-sizing:border-box;text-align:center;border-radius:.14rem;border:.04rem solid #888}:focus{outline:.06rem solid #3b9cff}</style></head>
+<body><p>Enter the 4-digit code shown on the Mac</p><form onsubmit="location.href='/'+document.getElementById('c').value;return false">
+<input id="c" type="tel" maxlength="4" autofocus> <button>OK</button></form></body></html>
+"""
+
+// Written in old-style JavaScript on purpose: TV browsers lag years behind.
+/// Changes whenever the page does, so an open TV page can replace itself after an update.
+private let pageVersion = String(viewerPage.utf8.reduce(UInt64(5381)) { $0 &* 33 &+ UInt64($1) }, radix: 36)
+private let viewerPage = """
+<!DOCTYPE html><html lang="en"@M@><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="theme-color" content="#000000"><link rel="manifest" href="@B@/app.webmanifest"><link rel="icon" type="image/png" href="@B@/icon.png?192"><link rel="apple-touch-icon" href="@B@/icon.png?192"><title>TellyBeam</title>
+<style>/* 1rem is 100 px on a 1920 x 1080 page. fit() keeps that share of the screen on every TV; these rules are the start value. */
+html{font-size:5.2083vw;-webkit-text-size-adjust:100%}@media(min-aspect-ratio:16/9){html{font-size:9.259vh}}@media(max-aspect-ratio:1/1){html{font-size:12.5vw}}
+html,body{margin:0;height:100%;background:#000;overflow:hidden}video,img,canvas{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain}#ptr{width:0;height:0;object-fit:fill;will-change:transform;transition:none;animation:none;pointer-events:none}
+/* Banners slide in at the top right, or at the bottom when the menu is at the top. */
+#t{position:absolute;z-index:3;top:4%;right:3%;max-width:8.6rem;box-sizing:border-box;padding:.75em 1.3em .75em .85em;border-radius:1.5em;font:.25rem/1.35 sans-serif;color:#fff;text-align:left;opacity:0;transform:translateY(-.12rem)}
+#t.in{opacity:1;transform:none}.an #t{transition:opacity .45s ease,transform .45s ease}.p1 #t{top:auto;bottom:4%;transform:translateY(.12rem)}.p1 #t.in{transform:none}
+.s1 #t{font-size:.31rem}.s2 #t{font-size:.37rem}
+/* Everyday news is a small quiet pill: an icon and two words. */
+#t.mini{padding:.4em .95em .4em .5em;border-radius:1.3em;background:rgba(20,22,30,.5);box-shadow:none;border-color:transparent;font-size:.22rem}.s1 #t.mini{font-size:.27rem}.s2 #t.mini{font-size:.32rem}
+#t.mini p{display:none}#t.mini b{font-weight:500}#t.mini #ti{width:1.7em;padding-right:.45em}#t.mini #ti svg{width:1.7em;height:1.7em;padding:.25em;background:none;color:#fff}#t.mini.in{opacity:.85}.up #t{left:3%;max-width:none}
+#t div{display:table-cell;vertical-align:middle}#ti{width:2.7em;padding-right:.8em}#ti svg{display:block;box-sizing:border-box;width:2.7em;height:2.7em;padding:.55em;border-radius:50%;background:var(--a,#0a84ff);color:#fff}
+#t.warn #ti svg{background:#ff9f0a;color:#111}#t.good #ti svg{background:#30d158;color:#111}#t b{display:block}#t p{margin:.1em 0 0;font-size:.9em;color:#dcdee5}#t p:empty{display:none}
+#l{position:absolute;top:30%;left:0;right:0;text-align:center;font:.44rem sans-serif;color:#fff}#l p{margin:.22rem 0}
+#o{position:absolute;top:0;left:0;right:0;bottom:0;background:#0b0d14;color:#d5d7de;font:.34rem/1.5 sans-serif;text-align:center;padding-top:16vh}
+#o svg{width:4.4em;height:4.4em}#l svg{width:3.4em;height:3.4em}
+#o h1{font-size:1.65em;color:#fff;margin:.24rem 0 .2rem}#o p{margin:.08rem 10%}
+.s1 #r1{font-size:.917em}.s2 #r1{font-size:.857em}.s1 .row{padding:.34em .8em}.s2 .row{padding:.18em .8em}
+.mac{box-sizing:border-box;width:15em;max-width:90%;margin:.35em auto;padding:.5em .9em;border-radius:.7em;background:rgba(255,255,255,.1);color:#fff;cursor:pointer;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.mac small{color:#c3c6d0;font-size:.75em;margin-left:.7em}
+.mac.on{background:#fff;color:#111;box-shadow:0 0 0 .14em var(--a,#0a84ff)}.mac.on small{color:#444}
+/* Matching to the seat: plain black, so that nothing but the test pattern lights up. */
+#k{position:absolute;z-index:5;top:0;left:0;right:0;bottom:0;background:#000;color:#fff;text-align:center;font:.32rem/1.4 sans-serif}#k.see{background:none}#k.see #kc{display:none}
+#kp{position:absolute;left:4%;right:4%;bottom:4%}#kp h2{font-size:1.15em;margin:0 0 .2em}#kp p{margin:0 auto .6em;max-width:24em;color:#d5d7de}#k.see #kp{left:0;right:0;bottom:0;padding:.7em 4% .9em;background:rgba(16,18,24,.88)}
+#kp button{font:inherit;color:#fff;background:rgba(255,255,255,.16);border:0;border-radius:.7em;padding:.45em 1.1em;margin:0 .3em;outline:none;cursor:pointer}#kp button.on{background:#fff;color:#111}
+#d{position:absolute;top:5%;left:4%;margin:0;padding:.83em 1.17em;border-radius:1.08em;font:.24rem/1.45 monospace;color:#fff;white-space:pre;pointer-events:none}.p1 #d{top:auto;bottom:5%}
+.dv.cu #m{text-align:right;right:3%}
+/* The menu floats like glass. Old TV browsers cannot blur what is behind, so light edges and a soft tint stand in for it. */
+.g{background:rgba(34,36,44,.8);background:linear-gradient(160deg,rgba(74,78,92,.8),rgba(30,32,40,.84) 45%,rgba(22,24,30,.88));box-shadow:inset 0 .02rem 0 rgba(255,255,255,.28),inset 0 0 0 .01rem rgba(255,255,255,.14),0 .24rem .7rem rgba(0,0,0,.55)}
+.k1 .g{background:rgba(16,18,24,.74)}.k2 .g{background:#1c1c1e}
+#m{position:absolute;left:0;right:0;bottom:6%;text-align:center;font:.3rem/1.3 sans-serif;color:#fff}
+.p1 #m{bottom:auto;top:6%}.s1 #m{font-size:.36rem}.s2 #m{font-size:.42rem}
+#mp{display:inline-block;max-width:94%;box-sizing:border-box;padding:1em 1.3em 1.1em;border-radius:1.5em;text-align:left}
+#mh0{overflow:hidden;padding:0 .4em .7em}#mt{float:left;font-weight:bold}#mc{float:right;color:#e4e5ea;padding-left:2em}
+#mh,#mw{padding:.75em .4em 0;color:#e4e5ea;min-height:1.3em}#mh,#mw{width:0;min-width:100%;box-sizing:border-box}#mw{color:#ffd27a}
+#r0{white-space:nowrap}#r0 button{display:inline-block;vertical-align:top;width:6.2em;height:6.5em;margin:0 .22em;padding:.4em .2em;border:0;border-radius:1em;background:rgba(255,255,255,.13);color:#fff;font:inherit;outline:none;cursor:pointer}
+#r0 svg{display:block;margin:0 auto .45em;width:1.9em;height:1.9em}#r0 span{display:block;font-size:.87em}
+#r0 b{display:block;font-size:.87em;font-weight:normal;color:#c9ccd4;min-height:1.3em}#r0 [data-hot] b{font-weight:bold;color:#fff}#r0 button.on b{color:#111}
+#r0 [data-hot] svg{color:var(--a,#0a84ff)}#r0 .w{display:none}#r0 [data-hot] .w{display:inline}#r0 [data-hot] .x{display:none}
+#r0 button.on{background:#fff;color:#111;box-shadow:0 0 0 .14em var(--a,#0a84ff),0 .14rem .34rem rgba(0,0,0,.5);transform:scale(1.07)}
+.row{overflow:hidden;box-sizing:border-box;width:23.6em;max-width:100%;margin:.18em 0;padding:.5em .8em;border-radius:.7em;background:rgba(255,255,255,.08);cursor:pointer}.row span{float:left}.row b{float:right;font-weight:normal;color:#e4e5ea}
+.row i{display:inline-block;width:.8em;height:.8em;margin-right:.4em;border-radius:50%;background:var(--a,#0a84ff);vertical-align:-.06em;box-shadow:0 0 0 .02rem rgba(255,255,255,.6)}
+.row.on{background:#fff;color:#111;box-shadow:0 0 0 .14em var(--a,#0a84ff)}.row.on b{color:#111;font-weight:bold}
+.an #r0 button,.an .row{transition:transform .16s ease-out,background-color .12s}
+.an #mp{animation:rise .2s ease-out}@keyframes rise{from{opacity:0;transform:translateY(.24rem)}to{opacity:1;transform:none}}
+@media (prefers-reduced-motion:reduce){.an #t{transition:none}.an #mp{animation:none}.an #r0 button,.an .row{transition:none}}
+/* Upright or narrow pages: buttons take several lines. */
+.up #r0{white-space:normal;text-align:center}.up #r0 button{margin:.22em}.up #d{white-space:pre-wrap;max-width:92%;box-sizing:border-box}
+</style></head>
+<body><div id="l"><svg width="150" height="150" viewBox="0 0 100 100"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#296bdb"/><stop offset="1" stop-color="#1a295c"/></linearGradient></defs><rect width="100" height="100" rx="23" fill="url(#g)"/><rect x="14" y="23" width="72" height="45" rx="6" fill="#fff"/><rect x="18" y="27" width="64" height="37" rx="3" fill="#121a38"/><rect x="36" y="73" width="29" height="5" rx="2.5" fill="#fff"/><path d="M41.500 32V57L47.500 52L51 60.500L56 58L52 50H60Z" fill="#fff"/></svg><p>TellyBeam</p></div><video id="v" muted playsinline></video><canvas id="c" width="1920" height="1080" style="visibility:hidden"></canvas><img id="i" alt="" style="visibility:hidden"><img id="j" alt="" style="visibility:hidden"><canvas id="vg" width="16" height="9" style="visibility:hidden"></canvas><img id="ptr" alt="" style="visibility:hidden"><div id="t" class="g in" role="status" aria-live="polite"><div id="ti"></div><div><b id="s">Connecting to your Mac</b><p id="sp"></p></div></div>
+<div id="o" style="display:none"><svg width="150" height="150" viewBox="0 0 100 100"><defs><linearGradient id="g2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#296bdb"/><stop offset="1" stop-color="#1a295c"/></linearGradient></defs><rect width="100" height="100" rx="23" fill="url(#g2)"/><rect x="14" y="23" width="72" height="45" rx="6" fill="#fff"/><rect x="18" y="27" width="64" height="37" rx="3" fill="#121a38"/><rect x="36" y="73" width="29" height="5" rx="2.5" fill="#fff"/><path d="M41.500 32V57L47.500 52L51 60.500L56 58L52 50H60Z" fill="#fff"/></svg><h1 id="oh"></h1><p id="o1"></p><p id="o2"></p><p id="o3"></p><div id="ol"></div></div>
+<pre id="d" class="g" style="display:none"></pre><div id="m" style="display:none"><div id="mp" class="g"><div id="mh0"><span id="mt"></span><span id="mc"></span></div><div id="r0"><button id="b0"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg><span></span><b></b></button><button id="b1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.500v5h3.500L12 18.500v-13L7.500 9.500z"/><path class="w" d="M15.500 9a4 4 0 0 1 0 6M18 6.500a8 8 0 0 1 0 11"/><path class="x" d="M16 9.500l5 5M21 9.500l-5 5"/></svg><span></span><b></b></button><button id="b2"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3L5 14h6l-1 7 8-11h-6z"/></svg><span></span><b></b></button><button id="b3"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg><span></span><b></b></button><button id="b4"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.500-5.800M20 3.500V8h-4.500"/></svg><span></span><b></b></button><button id="b5"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18"/></svg><span></span><b></b></button></div><div id="r1" style="display:none"></div><div id="mh"></div><div id="mw"></div></div></div>
+<div id="k" style="display:none"><canvas id="kc"></canvas><div id="kp"><h2 id="kh"></h2><p id="kt"></p><button id="k0"></button><button id="k1"></button><button id="k2"></button><button id="k3"></button></div></div>
+<script>
+var base=location.pathname.replace(/\\/+$/,''),v=document.getElementById('v'),im=document.getElementById('i'),t=document.getElementById('t'),s=document.getElementById('s');
+var gen=0,simple=false,stop=null,hideTimer=0,soundOn=false,armed=false;
+function note(m){try{var x=new XMLHttpRequest();x.open('GET',base+'/note?'+encodeURIComponent(m));x.send()}catch(e){}}
+// Banners, one at a time. id: a newer one with the same id replaces the older. ms 0: stays until cleared.
+// rank 0: nice to know, 1: important, 2: always shown. While the menu is open they wait, or are dropped when only nice to know.
+var ICON={bolt:'<path d="M13 3L5 14h6l-1 7 8-11h-6z"/>',play:'<rect x="3" y="5" width="18" height="14" rx="2.500"/><path d="M10 9.500v5l4.500-2.500z"/>',tv:'<rect x="3" y="4.500" width="18" height="12" rx="2"/><path d="M8.500 20h7"/>',
+ wifi:'<path d="M3 9.500a13 13 0 0 1 18 0M6.200 13a8.500 8.500 0 0 1 11.600 0M9.300 16.300a4 4 0 0 1 5.400 0M12 19.500v.01"/>',warn:'<path d="M12 4L2.800 20h18.400zM12 10v4.500M12 17.300v.01"/>',good:'<path d="M5 12.500l4.500 4.500L19 7.500"/>'};
+var cur={id:'link',ms:0,rank:2},line=[],curTimer=0;
+function icon(k){el('ti').innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'+ICON[k]+'</svg>'}
+function banner(id,kind,title,text,ms,rank){if(rank<(LOOK.tell||0))return;var b={id:id,kind:kind,title:title,text:text,ms:ms,rank:rank,at:Date.now()};
+ line=line.filter(function(x){return x.id!==id});
+ if(shown()||off){if(rank&&!off)line.push(b);return}
+ if(!cur||cur.id===id||rank>cur.rank||id==='mode'&&!cur.rank){if(cur&&cur.id!==id&&cur.rank)line.unshift(cur);return put(b)}
+ line.push(b);if(line.length>3)line.shift()}
+function put(b){cur=b;clearTimeout(curTimer);icon(b.kind);s.textContent=b.title;el('sp').textContent=b.text||'';t.className='g'+(b.rank?'':' mini')+(b.kind==='warn'||b.kind==='good'?' '+b.kind:'');t.style.display='block';fitBanner();
+ t.offsetWidth;t.className+=' in';if(b.ms)curTimer=setTimeout(done,b.ms)}
+function done(){clearTimeout(curTimer);cur=null;t.className=t.className.replace(' in','');curTimer=setTimeout(function(){t.style.display='none';next()},LOOK.anim?480:0)}
+function next(){if(cur||shown()||off)return;var b;while(b=line.shift())if(!b.ms||Date.now()-b.at<(b.rank?60000:6000))return put(b)}
+function clear(id){line=line.filter(function(x){return x.id!==id});if(cur&&cur.id===id)done()}
+function hush(all){clearTimeout(curTimer);if(cur&&cur.rank&&!all)line.unshift(cur);cur=null;if(all)line=[];t.style.display='none'}
+function fitBanner(){if(t.style.display!=='none')squeeze(t,t,PW*(PH>PW?0.94:0.6),PH*0.4)}
+// The connection as the person sees it. new: not yet connected, ok, lost: the network failed, player: only the video stopped.
+var state0='new',lateN=0,lateAt=0,waitAt=0,waitN=0,modeAt=0,sizeAt=0,tall0=0;
+function live(){if(state0==='ok')return;var was=state0;state0='ok';
+ if(!armed)banner('link','tv','Connected to your Mac','Press OK on the remote for sound and full screen.',12000,2);
+ else if(was==='new')banner('link','tv','Connected to your Mac',ext?'This TV is the second screen.':'This TV shows a copy of its screen.',4000,0);
+ else banner('link','good',was==='player'?'Video is playing again':'Connected again','',2500,1);
+ if(cur&&cur.id==='link'&&!cur.ms)done();
+ var a=last&&last.app;try{var o=localStorage.getItem('app');if(a){if(o&&o!==a)banner('app','good','TellyBeam was updated','Now version '+a+'.',4000,0);localStorage.setItem('app',a)}}catch(e){}}
+function trouble(player){if(state0==='new')return;state0=player?'player':'lost';
+ banner('link','warn',player?'Restarting the video':'Connection interrupted',player?'It stopped on this TV. Just a moment.':'Trying to reach the Mac again.',0,1)}
+function modeNow(q){var d=Date.now();if(state0!=='ok')return;modeAt=d;
+ if(q)banner('mode','bolt','Quick mode','You are using the mouse. Fast response.',2200,0);else banner('mode','play','Smooth video','Best picture, with matched sound.',2000,0)}
+// Every 10 s: is the Mac there, is this page current, and is there advice to show?
+var errs=0;window.onerror=function(m,u,l){if(errs++<5)note('page error: '+m+' at line '+l)};
+var VER='@V@',off=false,misses=0,last=null,tipText='',tipAt=0,el=function(i){return document.getElementById(i)};
+function hi(cb){var x=new XMLHttpRequest(),done=false;function fin(o){if(!done){done=true;cb(o,x.status)}}
+ x.open('GET',base+'/hi?'+Date.now());x.timeout=4000;x.onerror=x.ontimeout=function(){fin(null)};
+ x.onload=function(){var o=null;if(x.status===200)try{o=JSON.parse(x.responseText)}catch(e){}if(o){last=o;knowMac(o);fresh(o);angleIs(o.angle)}fin(o)};x.send()}
+function reload(){try{if(Date.now()-(+sessionStorage.getItem('re')||0)<60000)return;sessionStorage.setItem('re',Date.now())}catch(e){return}location.reload()}
+var ac=window.applicationCache;
+if(ac)ac.addEventListener('updateready',function(){try{ac.swapCache()}catch(e){}reload()});
+function fresh(o){if(o.v===VER)return;if(ac&&ac.status!==0)try{ac.update();return}catch(e){}reload()}
+function lost(o,code){if(code===404)reload();
+ if(!off){seatClose();choosing=false;found=[];msel=0;off=true;gen++;picRun++;quiet();if(stop)stop();hush(true);if(state0!=='new')state0='lost'}
+ var a=['Not connected to the Mac','On the Mac, open TellyBeam and click Start Casting.','Check that the Mac is awake and on the same network as this TV.','If TellyBeam shows a different address, open that one here.'];
+ if(o)a=['Waiting for the Mac\\'s picture','The Mac is connected but is not sending a picture yet.','Wake the Mac\\'s screen, or stop and start casting again.',''];
+ else if(code===404||code===403)a=['Casting was restarted','TellyBeam now uses another address or code.','Open the address it shows on the Mac.',''];
+ if(choosing)return;
+ el('oh').textContent=a[0];el('o1').textContent=a[1];el('o2').textContent=a[2];el('o3').textContent=a[3];el('o').style.display='block';if(!o){seek();seekKnown()}macList();fitOff()}
+function back(){off=false;clearTimeout(goTimer);seeking=0;if(choosing)macList();else{el('ol').innerHTML='';el('o').style.display='none'}begin(last)}
+// Auto unless the person chose otherwise. A choice in the menu is remembered.
+var ext=false;
+var mode='auto',modeTimer=0,canAuto=!!(window.WebSocket&&window.Blob&&window.DataView&&(window.MediaSource||window.WebKitMediaSource)&&!/[?&](whole|simple)/.test(location.search));
+function want(){var m='';try{m=localStorage.getItem('pm'+(ext?1:0))||''}catch(e){}if(m==='quick'||m==='smooth')return m;return canAuto?'auto':ext?'quick':'smooth'}
+function setMode(m){mode=m;try{localStorage.setItem('pm'+(ext?1:0),m)}catch(e){}clearTimeout(modeTimer);modeTimer=setTimeout(function(){if(off)return;
+ if(m==='auto'){autoStart();banner('mode','tv','Auto mode','Quick while you use the mouse, smooth when you stop.',4500,0)}
+ else if(m==='quick'){simple=false;pictures('chosen in menu');banner('mode','bolt','Quick mode','Best for working.',3000,0)}else{smooth();banner('mode','play','Smooth video','Best for films.',3000,0)}
+ if(shown()){label();hint()}},900)}
+// Auto: quick while the mouse is used on the cast screen, smooth when it rests and something plays. The Mac decides.
+// The one on top (c: canvas, v: video) stays until the other has a picture, so nothing goes black in between.
+var auto=false,top0='',link=null,turnNo=0,heard=true;
+function tellMac(x){try{link.send(x)}catch(e){}}
+function reveal(){top0='c';cv.style.visibility='visible';paint();im.style.visibility=el('j').style.visibility='hidden';settle()}
+function endVideo(){if(stop)stop();stop=null;eye=null;gen++;try{v.pause()}catch(e){}v.muted=true;v.style.display='none'}
+function settle(){if(!auto||!simple)return;if(heard)v.muted=true;if(heard&&top0==='c')endVideo()}
+function autoStart(){auto=true;mode='auto';simple=true;top0='';heard=true;turnNo++;glide=0;endVideo();cv.style.visibility=im.style.visibility=el('j').style.visibility='hidden';var run=++picRun;
+ if(!armed)soundOn=false;note('auto: quick');tiles(run);sound()}
+function turn(q){
+ if(q){if(simple)return;simple=true;var n=++turnNo;note('auto: quick');modeNow(true);
+  if(top0==='c'){glide=0;if(flow)flow.go();endVideo();if(!ctx&&!tele)sound()}
+  else{heard=!soundOn||!!ear;if(!ear)sound();setTimeout(function(){if(n!==turnNo)return;heard=true;if(top0==='c')settle();else reveal()},1500)}}
+ else{if(!simple){if(top0==='v')tellMac('pause');return}
+  simple=false;turnNo++;extra=0;v.muted=true;v.style.display='';video()}
+ if(shown()){label();hint()}}
+// One player carries the sound through both modes, so there is never a second copy to repeat or skip. Only its delay changes:
+// the sound and the quick pictures fall back a little slower than normal until they are level with the smooth video, and then it is shown.
+// All of this is counted in film time, the Mac's own clock. ear: the moment being heard, eye: the moment the video shows.
+var glide=0,joinT=0,ear=null,eye=null,eyeOff=null,flow=null,early=null,drawn=0;
+function wall(){return (window.performance&&performance.now?performance.now():Date.now())/1000}
+function seen(){var f=eye?eye():null;if(f===null)return eyeOff=null;var o=f-wall();eyeOff=eyeOff===null||Math.abs(o-eyeOff)>0.12?o:eyeOff+(o-eyeOff)*0.1;return eyeOff+wall()}
+function following(){return auto&&!simple&&!!eye}
+function mute(){v.muted=!soundOn||(auto&&(top0!=='v'||!!ctx||!!tele))}
+function onTop(){if(!auto||simple||top0==='v'||glide)return;if(!ear)return swap(0);glide=wall();early=null;clearInterval(joinT);var lost=0;
+ joinT=setInterval(function(){if(!glide||!auto||simple)return clearInterval(joinT);
+  var e=ear?ear():null,f=seen(),d=e===null||f===null?null:e-f+sync/1000,t=wall()-glide;if(d===null)lost++;else lost=0;
+  if(d!==null&&t>1.2&&Math.abs(d)<(t>8?0.06:0.02)||lost>30||t>12){clearInterval(joinT);swap(d)}},50)}
+// Smooth video is level with what is heard: show it.
+function swap(d){var t=glide?wall()-glide:0,f=seen(),pic=drawn&&f!==null?((drawn-f)*1000).toFixed(0)+' ms':'unknown';glide=0;top0='v';paintSoon();cv.style.visibility='hidden';if(flow)flow.drop();tellMac('pause');mute();
+ note('auto: smooth');note('joined after '+t.toFixed(1)+'s, apart '+(d===null?'unknown':(d*1000).toFixed(0)+' ms')+', picture '+pic);modeNow(false)}
+function leaveAuto(){if(auto)note('auto: off');auto=false;glide=0;turnNo++}
+function plain(run){if(!auto)return frames(run);leaveAuto();canAuto=false;mode=want();simple=false;if(mode==='quick')pictures('no socket');else smooth()}
+function begin(o){ext=!!(o&&o.ext);mode=/[?&]simple/.test(location.search)?'quick':want();if(mode==='auto')autoStart();else if(mode==='quick'){simple=false;pictures(ext?'second screen':'preferred')}else smooth()}
+function check(){hi(function(o,code){
+  if(o&&o.live){misses=0;if(off)back();advise(o)}
+  else if(off||++misses>=2)lost(o,code);
+  setTimeout(check,off||misses?3000:10000)})}
+var TITLE={network:'Slow connection',player:'Picture lowered for this TV',stalled:'Smooth video stopped'};
+function advise(o){var x=o.tip,d=Date.now();
+ if(!x){if(tipText){tipText='';clear('net');banner('net','good','Connection is good again','Full quality is back.',3500,0)}
+  // Late without being slow enough for advice: say so when it lasts.
+  lateN=simple&&o.late>0.3?lateN+1:0;if(lateN>1&&d-lateAt>300000){lateAt=d;banner('late','wifi','The picture is running late','About '+o.late.toFixed(1)+' s behind. The Mac is sending lighter pictures.',6000,1)}return}
+ if(x===tipText&&d-tipAt<900000)return;tipText=x;tipAt=d;banner('net',o.why==='network'?'wifi':'warn',TITLE[o.why]||'For a better picture',x,9000,1)}
+// What this TV does itself, counted all the time and shown by Developer info.
+var W0={n:0,by:0,dec:0,draw:0,late:0,re:0,last:'',snd:'none yet',vid:'',size:''},mark={},tickAt=Date.now();
+setInterval(function(){var d=Date.now();W0.late+=Math.max(0,d-tickAt-100);tickAt=d},100);
+function since(name){var a=mark[name],d=Date.now(),b={t:d,n:W0.n,by:W0.by,dec:W0.dec,draw:W0.draw,late:W0.late};mark[name]=b;if(!a||d<=a.t)return null;
+ var s=(d-a.t)/1000,n=b.n-a.n;return {rate:n/s,mbps:(b.by-a.by)*8/1e6/s,dec:n?(b.dec-a.dec)/n:0,draw:n?(b.draw-a.draw)/n:0,busy:Math.min(100,(b.late-a.late)/s/10)}}
+since('note');
+function work(x){return 'unpack '+x.dec.toFixed(0)+' ms, draw '+x.draw.toFixed(1)+' ms, page busy '+x.busy.toFixed(0)+'%'}
+var ctx=null,gain=null,soundRun=0,picRun=0;
+var soundLag=0,sync=0,SID=Math.random().toString(36).slice(2,10);try{sync=Math.max(-400,Math.min(400,+localStorage.getItem('sync')||0))}catch(e){}
+var tele=null,audioFails=0;
+function quiet(){soundLag=0;ear=null;soundRun++;if(tele){try{tele.pause();tele.removeAttribute('src');tele.load()}catch(e){}tele=null}if(ctx&&ctx.close)try{ctx.close()}catch(e){}ctx=gain=null}
+function sound(){quiet();var run=soundRun,AC=window.AudioContext||window.webkitAudioContext;if(!AC||audioFails>1||/[?&]aac/.test(location.search))return aacSound(run);
+ var step='open';try{ctx=new AC();step='gain';gain=ctx.createGain();gain.gain.value=soundOn?1:0;step='connect';gain.connect(ctx.destination)}
+ catch(e){note('Web Audio '+e.name+' at '+step+': '+e.message);audioFails++;quiet();run=soundRun;setTimeout(function(){if((simple||auto)&&run===soundRun)sound()},800);return}
+ var pos=0,at=0,gaps=0,lead=0.15,played=0,told=0,lastT=-1,movedAt=Date.now(),me=ctx;
+ // Start over with a new player: some TVs stop theirs for good after a pause in the sound.
+ function again(why,ms){if(run!==soundRun)return;note('sound restart: '+why);soundRun++;ear=null;setTimeout(function(){if((simple||auto)&&run+1===soundRun)sound()},ms)}
+ var reel=Reel(),film=0,segs=[],fast=false,fix=false,late=me.outputLatency||me.baseLatency||0;
+ function filmOf(n){return film-(reel.end-n)/48000}
+ function hears(){var t=me.currentTime-late,i;for(i=segs.length-1;i>=0;i--){var g=segs[i];if(t>=g.at)return t<g.at+g.len+0.02?g.a+(g.b-g.a)*(t-g.at)/g.len:null}return null}
+ var beat=setInterval(function(){if(run!==soundRun)return clearInterval(beat);pump()},60);
+ function ask(){if(run!==soundRun)return;var x=new XMLHttpRequest();x.open('GET',base+'/pcm?'+pos+'&'+Date.now());x.responseType='arraybuffer';x.timeout=8000;
+  x.onerror=x.ontimeout=function(){again('no reply',1500)};
+  x.onload=function(){if(run!==soundRun)return;if(x.status!==200)return again('http '+x.status,x.status===404?10000:1500);
+   pos=+x.getResponseHeader('X-Next');var xf=+x.getResponseHeader('X-Film');try{play(new Int16Array(x.response),xf)}catch(e){return again(e.name+' '+e.message,1500)}setTimeout(ask,0)};x.send()}
+ function play(d,xf){var f=d.length>>1,now=me.currentTime,w=Date.now();if(now!==lastT){lastT=now;movedAt=w}
+  if(me.state==='suspended'){movedAt=w;return}if(!f)return;
+  if(w-movedAt>2500)return again('player stopped at '+now.toFixed(1)+'s, '+me.state,100);
+  reel.put(d,pos/4-f);film=xf;pump()}
+ // Hand over the next 0.35 s only, so a change of speed is heard soon.
+ function pump(){if(me.state==='suspended'||!reel.end)return;var now=me.currentTime,F=2400,l,r,stock,off,b,want,p0,jump;
+  while(at-now<0.35){stock=(reel.end-reel.at)/48000+Math.max(0,at-now);want=lead+0.1+Math.max(0,sync)/1000;
+   if(at<now+0.02){if(at&&stock<0.05)return;if(at){gaps++;if(lead<0.4)lead+=0.05}at=now+(following()?0.05:lead+Math.max(0,sync)/1000)}
+   // off: how far the sound is ahead of where it should be, in seconds. Ahead is stretched, behind is shortened, the pitch stays.
+   jump=false;var f=following()?seen():null;
+   if(f!==null){off=filmOf(reel.at)-(f+at-now+late-sync/1000);if(Math.abs(off)>(glide?0.015:0.035))fix=true;else if(Math.abs(off)<0.012)fix=false;if(!fix)off=0;jump=Math.abs(off)>1.4}
+   else{if(stock>want+0.25)fast=true;else if(stock<want+0.05)fast=false;off=fast?want-stock:0;jump=off<-2}
+   b=me.createBuffer(2,F,48000);l=b.getChannelData(0);r=b.getChannelData(1);p0=reel.at;
+   if(!reel.take(l,r,F,Math.round(off*48000),jump))break;if(jump)note('sound jumped '+off.toFixed(2)+'s');
+   var o=me.createBufferSource();o.buffer=b;o.connect(gain);o.start(at);segs.push({at:at,len:F/48000,a:filmOf(p0),b:filmOf(reel.at)});if(segs.length>60)segs.shift();ear=hears;
+   if(!heard&&!played){var tn=turnNo;setTimeout(function(){if(tn===turnNo){heard=true;settle()}},Math.max(0,(at-now)*1000))}
+   at+=F/48000;played+=F/48000}
+  stock=(reel.end-reel.at)/48000+at-now;soundLag=soundLag*0.95+stock*0.05;W0.snd='Web Audio, '+stock.toFixed(2)+' s behind, '+gaps+' gaps';
+  var w=Date.now();if(w-told>10000){told=w;note('sound playing, rate '+me.sampleRate+' played '+played.toFixed(1)+'s ahead '+stock.toFixed(2)+'s gaps '+gaps+(soundOn?'':' (off)'))}}
+ ask()}
+// The last seconds of sound. It can be played a little slower or faster at the same pitch, by repeating or leaving out
+// single waves (5 to 25 ms) where the sound matches itself best.
+function Reel(){var N=288000,A=new Float32Array(N),B=new Float32Array(N),X=480,me={from:0,end:0,at:0},credit=0;
+ function m(n){n%=N;return A[n]+B[n]}
+ function like(p,L,st){var ab=0,aa=1e-9,bb=1e-9,j,a,b;for(j=0;j<X;j+=st){a=m(p+j);b=m(p+j-L);ab+=a*b;aa+=a*a;bb+=b*b}return aa+bb<1e-4?1:ab/Math.sqrt(aa*bb)}
+ function pick(p,dir,most){var best=-2,L=0,k,c;for(k=240;k<=most;k+=4){c=like(p,dir*k,4);if(c>=best){best=c;L=k}}
+  var k0=L;for(k=Math.max(240,k0-3);k<=Math.min(most,k0+3);k++){c=like(p,dir*k,2);if(c>best){best=c;L=k}}return best<0.6&&credit<1800?0:L}
+ me.put=function(d,n0){var f=d.length>>1,i,k;if(n0!==me.end){me.from=me.end=me.at=n0;credit=0}
+  for(i=0;i<f;i++){k=(n0+i)%N;A[k]=d[2*i]/32768;B[k]=d[2*i+1]/32768}me.end=n0+f;me.from=Math.max(me.from,me.end-N)};
+ // Fills l and r with F frames. off: frames ahead (above 0, repeat some) or behind (below 0, leave some out).
+ me.take=function(l,r,F,off,jump){var p=me.at,L=0,i,a,b,w,dir=off>0?1:-1;if(p<me.from)p=me.at=me.from;if(p+F>me.end)return false;
+  if(jump)L=Math.max(p+F+X-me.end,Math.min(p-me.from,off));
+  else if(off){credit=Math.min(1800,credit+F*0.15);var most=Math.min(1200,credit,Math.abs(off)*1.1)|0;
+   if(credit>=600||most<credit)if(most>=240&&(dir>0?p-most>=me.from:p+most+F+X<=me.end)){L=dir*pick(p,dir,most);credit-=Math.abs(L)}}
+  else credit=0;
+  for(i=0;i<F;i++){b=(p+i-L)%N;if(L&&i<X){a=(p+i)%N;w=i/X;l[i]=A[a]*(1-w)+A[b]*w;r[i]=B[a]*(1-w)+B[b]*w}else{l[i]=A[b];r[i]=B[b]}}
+  me.at=p+F-L;return true};
+ return me}
+// The Mac's mouse pointer, drawn here the moment it moves. Places and sizes come in sixteenths of a pixel of the 1920 x 1080 picture.
+var ptr=el('ptr'),MP=null,mpX=0,mpY=0,mpOn=false,mpAt=0,mpUrl='';
+function pointIs(d,b){MP={x:d.getUint16(7,true),y:d.getUint16(9,true),w:d.getUint16(11,true),h:d.getUint16(13,true)};if(mpUrl)URL.revokeObjectURL(mpUrl);
+ mpUrl=URL.createObjectURL(new Blob([new Uint8Array(b,15)],{type:'image/png'}));ptr.src=mpUrl;pointDraw()}
+function pointAt(x,y,on){mpX=x;mpY=y;mpOn=!!on;mpAt=Date.now();pointDraw()}
+function pointDraw(){var see=mpOn&&MP&&!off&&PW&&(top0==='c'||top0==='v'&&auto&&Date.now()-mpAt<3000);if(!see){if(ptr.style.visibility!=='hidden')ptr.style.visibility='hidden';return}
+ var k=Math.min(PW/1920,PH/1080),t='translate('+((PW-1920*k)/2+(mpX-MP.x)/16*k).toFixed(2)+'px,'+((PH-1080*k)/2+(mpY-MP.y)/16*k).toFixed(2)+'px)';
+ ptr.style.width=(MP.w/16*k).toFixed(2)+'px';ptr.style.height=(MP.h/16*k).toFixed(2)+'px';ptr.style.webkitTransform=t;ptr.style.transform=t;if(ptr.style.visibility!=='visible')ptr.style.visibility='visible'}
+// Rests out of sight while a film plays, and goes when the connection does.
+setInterval(function(){if(ptr.style.visibility==='visible'){if(!link||link.readyState!==1)mpOn=false;pointDraw()}},500);
+// Viewing angle, done here when this TV is quick enough: the picture on top (canvas or video) is drawn once more through WebGL
+// with the same correction as Sources/Angle.swift. The Mac says from which moment of the film its pictures come uncorrected.
+var AN=null,angleN=0,vg=el('vg'),gl=null,bent=-1,vgCan=0,slow=0,tries=0,againAt=0,cost=0,keepTill=0,glWhy='',trying=false,soon=false,loopOn=false,paints=0,shownAt=-1;
+var angleText=null,newsT=0,askN=null;
+var modeAsk=null;
+function angleIs(a){if(!a)return;if(modeAsk!==null&&a.modeN>modeAsk&&a.mode)setMode(a.mode==='auto'&&!canAuto?'quick':a.mode);modeAsk=a.modeN||0;if(askN!==null&&a.ask>askN)seatOpen();askN=a.ask;if(angleText!==null&&a.text!==angleText&&!SEAT)banner('angle','tv','Viewing angle',a.text,2500,1);angleText=a.text;var had=AN;angleN=a.n;AN=a.curve?a:null;if(!AN){if(had)hideAngle();return}
+ if(vgCan&&a.can!==vgCan)note(vgCan>0?'angle: tv ok '+cost.toFixed(1)+' ms':'angle: tv slow');paintSoon();loop()}
+function onScreen(){if(off)return null;if(auto)return top0==='v'?v:top0==='c'?cv:null;return simple?(cv.style.visibility==='visible'?cv:null):v}
+function isRaw(){if(!AN)return false;var x=onScreen(),f=x===v?seen():drawn;return f===null||f>=AN.from?AN.raw:AN.was}
+function hideAngle(){if(vg.style.visibility!=='hidden')vg.style.visibility='hidden'}
+function glStart(){if(gl)return !gl.isContextLost();var o={alpha:false,depth:false,stencil:false,antialias:false,preserveDrawingBuffer:false},i;
+ try{gl=vg.getContext('webgl',o)||vg.getContext('experimental-webgl',o)}catch(e){}if(!gl){glWhy=': no context';return false}
+ var w=Math.min(1920,Math.round((PW>PH?PW:PH)*(window.devicePixelRatio||1)))||1920;vg.width=w;vg.height=Math.round(w*9/16);gl.viewport(0,0,vg.width,vg.height);
+ var hp=gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER,gl.HIGH_FLOAT),P=gl.createProgram();
+ function add(t,x){var h=gl.createShader(t);gl.shaderSource(h,x);gl.compileShader(h);if(!gl.getShaderParameter(h,gl.COMPILE_STATUS))glWhy+=': '+gl.getShaderInfoLog(h);gl.attachShader(P,h)}
+ add(gl.VERTEX_SHADER,'attribute vec2 a;varying vec2 u;void main(){u=vec2(a.x+1.,1.-a.y)*.5;gl_Position=vec4(a,0.,1.);}');
+ add(gl.FRAGMENT_SHADER,'precision '+(hp&&hp.precision>0?'highp':'mediump')+' float;varying vec2 u;uniform sampler2D t,m;float f(float x){return texture2D(m,vec2((x*255.+.5)/256.,.5)).r;}void main(){vec3 c=texture2D(t,u).rgb;'+
+  'gl_FragColor=vec4(f(c.r),f(c.g),f(c.b),1.);}');
+ gl.linkProgram(P);if(!gl.getProgramParameter(P,gl.LINK_STATUS)){glWhy=(glWhy+': '+gl.getProgramInfoLog(P)+' error '+gl.getError()).slice(0,300);return false}gl.useProgram(P);
+ gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);var at=gl.getAttribLocation(P,'a');gl.enableVertexAttribArray(at);gl.vertexAttribPointer(at,2,gl.FLOAT,false,0,0);
+ var T=[gl.TEXTURE_MIN_FILTER,gl.LINEAR,gl.TEXTURE_MAG_FILTER,gl.LINEAR,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE];for(var tn=1;tn>=0;tn--){gl.activeTexture(gl.TEXTURE0+tn);gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());for(i=0;i<8;i+=2)gl.texParameteri(gl.TEXTURE_2D,T[i],T[i+1])}
+ gl.uniform1i(gl.getUniformLocation(P,'t'),0);gl.uniform1i(gl.getUniformLocation(P,'m'),1);bent=-1;
+ vg.addEventListener('webglcontextlost',function(e){e.preventDefault();giveUp('lost')});return true}
+// Draws one picture. With timed, it waits until the graphics chip is done and returns the milliseconds it all took.
+function bend(){var b=new Uint8Array(256),i,x,k,c=AN.curve;for(i=0;i<256;i++){x=i/255*32;k=Math.min(31,Math.floor(x));b[i]=Math.round(255*(c[k]+(c[k+1]-c[k])*(x-k)))}
+ gl.activeTexture(gl.TEXTURE1);gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);gl.texImage2D(gl.TEXTURE_2D,0,gl.LUMINANCE,256,1,0,gl.LUMINANCE,gl.UNSIGNED_BYTE,b);gl.activeTexture(gl.TEXTURE0);bent=AN.n}
+function drawAngle(x,timed){var w=wall();if(bent!==AN.n)bend();gl.texImage2D(gl.TEXTURE_2D,0,gl.RGB,gl.RGB,gl.UNSIGNED_BYTE,x);gl.drawArrays(gl.TRIANGLES,0,3);
+ if(timed)gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(4));return (wall()-w)*1000}
+// The Mac needs a moment to take over, so carry on until its corrected pictures arrive.
+function giveUp(why){vgCan=-1;againAt=Date.now()+600000*Math.pow(2,Math.min(4,tries++));keepTill=Date.now()+(why==='lost'||!why.indexOf('no graphics')?0:5000);if(keepTill<=Date.now())hideAngle();note('angle: tv slow '+why)}
+// Can this TV do it without falling behind? Time real pictures, out of sight.
+function tryAngle(){if(trying||vgCan||!AN)return;var x=onScreen();if(!x||(x===v&&v.readyState<2))return;trying=true;var L=[];
+ try{if(!glStart()){trying=false;gl=null;return giveUp('no graphics'+glWhy)}}catch(e){trying=false;return giveUp(e.name)}
+ requestAnimationFrame(function step(){var y=onScreen();if(!AN){trying=false;return}
+  try{if(y)L.push(drawAngle(y,true));else{trying=false;return}}catch(e){trying=false;return giveUp(e.name)}
+  if(L.length<14)return requestAnimationFrame(step);
+  trying=false;L=L.slice(4).sort(function(a,b){return a-b});cost=L[5];if(cost<=8&&L[8]<=16){vgCan=1;slow=0;note('angle: tv ok '+cost.toFixed(1)+' ms')}else giveUp(cost.toFixed(1)+' ms')})}
+function paintSoon(){if(!AN||soon)return;soon=true;requestAnimationFrame(function(){soon=false;paint()})}
+function paint(){if(!AN)return hideAngle();if(vgCan<0&&Date.now()>againAt)vgCan=0;if(!vgCan)return tryAngle();
+ var x=onScreen();if(vgCan<0&&Date.now()>keepTill||!x||!isRaw()||(x===v&&v.readyState<2))return hideAngle();
+ try{var check=++paints%30===0,c=drawAngle(x,check)}catch(e){return giveUp(e.name)}
+ if(vg.style.visibility!=='visible')vg.style.visibility='visible';
+ if(check&&vgCan>0){cost+=(c-cost)*0.3;slow=c>14?slow+1:0;if(slow>3)giveUp(c.toFixed(1)+' ms')}}
+// Smooth video has a new picture about every 33 ms. Where the browser cannot say when, look at every screen refresh.
+function loop(){if(loopOn)return;loopOn=true;var n=0,from=wall(),late=0,cb=!!v.requestVideoFrameCallback;
+ function go(){if(cb&&onScreen()===v&&!v.paused)v.requestVideoFrameCallback(turnOver);else requestAnimationFrame(turnOver)}
+ function turnOver(){if(!AN){loopOn=false;return hideAngle()}var x=onScreen(),t=v.currentTime;
+  if(x!==v){shownAt=-1;n=0;from=wall();if(!vgCan||vg.style.visibility==='visible'&&!isRaw())paintSoon();return setTimeout(go,100)}
+  if(cb||shownAt<0||Math.abs(t-shownAt)>(cost<5?0.012:0.03)){shownAt=t;paint()}
+  // Too few refreshes while a video plays means the extra work is holding the TV up.
+  n++;var s=wall()-from;if(s>4){late=vgCan>0&&!v.paused&&!document.hidden&&vg.style.visibility==='visible'&&n/s<20?late+1:0;n=0;from=wall();if(late>1&&vgCan>0){late=0;giveUp('few pictures')}}
+  go()}
+ go()}
+// Matching the picture to the seat. Fine black and white lines give a known half of the light from every direction, whatever the panel
+// does to grays. The person makes the plain box look the same; that gray is what this TV needs, seen from there. Each later step
+// mixes a gray already found with black or white, which gives a quarter, an eighth, a sixteenth and three quarters.
+var SEAT=null,seatPrev=0,seatDir=0,SMARK=[72,99,136,186,224],SSTEP=[[3,-1,-2],[2,-1,3],[1,-1,2],[0,-1,1],[4,3,-2]],SEND=5;
+function seatRef(i){return i===-1?0:i===-2?255:SEAT.g[i]}
+function seatOpen(){if(off)return;if(custom)customize(false);if(shown())hide();if(choosing)macClose();SEAT={i:0,g:SMARK.slice(),on:1};el('k').style.display='block';note('seat: started');seatDraw();cursor()}
+function seatClose(){if(!SEAT)return;SEAT=null;el('k').style.display='none';cursor()}
+function seatSend(){var x=new XMLHttpRequest();x.open('GET',base+'/seat?on='+SEAT.on+'&p='+SEAT.g.join(','));x.send()}
+// The box may not pass the grays next to it, or the result would turn back on itself.
+function seatRange(m){var g=SEAT.g,lo=Math.ceil(SMARK[m]*0.15),hi=Math.min(252,Math.floor(SMARK[m]*1.35));
+ if(m<3)hi=Math.min(hi,g[m+1]-6);if(m===4)lo=Math.max(lo,g[3]+6);return [lo,hi]}
+function seatDraw(){if(!SEAT)return;var c=el('kc'),i=SEAT.i,see=i>=SEND,b=[['k0','Darker'],['k1','Lighter'],['k2',i<SEND-1?'Next':'Compare'],['k3',i?'Back':'Cancel']],n;
+ el('k').className=see?'see':'';el('kh').textContent=see?(SEAT.on?'With the correction':'Without the correction'):'Match '+(i+1)+' of '+SEND;
+ el('kt').textContent=see?'Press left or right to compare from your seat. Press OK to keep what you see now.':'Stay in your usual seat. Press left or right until the box in the middle blends into the lines around it, then press OK. Squinting helps.';
+ if(see)b=[['k0','Without'],['k1','With'],['k2','Keep this'],['k3','Match again']];
+ for(n=0;n<4;n++){el(b[n][0]).textContent=b[n][1];el(b[n][0]).className=n===2||see&&n===SEAT.on?'on':''}
+ if(see)return;
+ var d=window.devicePixelRatio||1,W=Math.round(PW*d),H=Math.round(PH*d),x=c.getContext('2d'),w=Math.round(W*0.62),h=Math.round(H*0.56),X=(W-w)>>1,Y=Math.round(H*0.06),S=SSTEP[i],z=Math.max(1,Math.round(Math.min(W/1920,H/1080)*3)),y;
+ if(c.width!==W||c.height!==H){c.width=W;c.height=H}
+ function gray(v){return 'rgb('+v+','+v+','+v+')'}
+ h-=h%(2*z);x.fillStyle='#000';x.fillRect(0,0,W,H);x.fillStyle=gray(seatRef(S[1]));x.fillRect(X,Y,w,h);x.fillStyle=gray(seatRef(S[2]));for(y=0;y<h;y+=2*z)x.fillRect(X,Y+y,w,z);
+ x.fillStyle=gray(SEAT.g[S[0]]);x.fillRect(X+Math.round(w*0.3),Y+2*z*Math.round(h*0.14/z),Math.round(w*0.4),2*z*Math.round(h*0.22/z))}
+function seatStep(up){if(SEAT.i>=SEND){var on=up?1:0;if(on!==SEAT.on){SEAT.on=on;seatSend()}return seatDraw()}
+ var d=Date.now(),m=SSTEP[SEAT.i][0],r=seatRange(m),far=d-seatPrev<350&&seatDir===up?6:2;seatPrev=d;seatDir=up;
+ SEAT.g[m]=Math.max(r[0],Math.min(r[1],SEAT.g[m]+(up?far:-far)));seatDraw()}
+function seatNext(){var g=SEAT.g,i=SEAT.i,m;if(i>=SEND){note('seat: kept '+(SEAT.on?'on':'off'));var on=SEAT.on;seatClose();banner('angle','tv','Viewing angle',on?'Matched to your seat':'Off',2500,1);return}
+ SEAT.i++;if(i===SEND-1){SEAT.on=1;seatSend();return seatDraw()}
+ // Start the next box where this one suggests.
+ m=SSTEP[i+1][0];var was=SSTEP[i][0],k=g[was]/SMARK[was],r=seatRange(m);g[m]=Math.max(r[0],Math.min(r[1],Math.round(m===4?(g[3]+255)/2:SMARK[m]*k)));seatDraw()}
+function seatBack(){if(!SEAT.i)return seatClose();if(SEAT.i>=SEND){SEAT.i=0;SEAT.g=SMARK.slice()}else SEAT.i--;seatDraw()}
+function seatMove(side,fwd){if(side)seatStep(fwd);else if(!fwd)seatBack()}
+function seatClick(e){for(var i=0;i<4;i++)if(el('k'+i).contains(e.target))return i<2?seatStep(i===1):i===2?seatNext():seatBack();if(ctl!=='free')seatNext()}
+// A saved page can find Macs that are casting, also after the network gave them other addresses. Nothing answers for the whole network,
+// so it asks the nearby addresses one by one: the ones it knows first, then this TV's own network, then the usual home networks.
+var found=[],msel=0,seeking=0,seekAt=0,sweeps=0,choosing=false,goTimer=0,myMac=null,PORTS=[8080,8090,8888];
+try{myMac=JSON.parse(localStorage.getItem('mac')||'null')}catch(e){}
+function listOn(){return choosing||off&&found.length>0}
+function knowMac(o){if(!o.mac||myMac&&myMac.id===o.mac&&myMac.name===o.macName)return;myMac={id:o.mac,name:o.macName};try{localStorage.setItem('mac',JSON.stringify(myMac))}catch(e){}}
+function ownNets(cb){var out=[],m=/^(\\d+\\.\\d+\\.\\d+)\\.\\d+$/.exec(location.hostname),R=window.RTCPeerConnection||window.webkitRTCPeerConnection,over=false,pc;
+ function add(n){if(/^(10\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.)/.test(n)&&out.indexOf(n)<0)out.push(n)}
+ function end(){if(over)return;over=true;if(m)add(m[1]);try{pc.close()}catch(e){}cb(out)}
+ if(!R)return end();
+ try{pc=new R({iceServers:[]});pc.createDataChannel('x');pc.onicecandidate=function(e){if(!e.candidate)return;var a=/ (\\d+\\.\\d+\\.\\d+)\\.\\d+ \\d+ typ host/.exec(e.candidate.candidate);if(a)add(a[1])};
+  pc.createOffer(function(d){pc.setLocalDescription(d,function(){},function(){})},function(){})}catch(e){return end()}
+ setTimeout(end,1200)}
+function seek(){if(seeking||!listOn()&&!off)return;var run=seeking=++seekAt;macList();ownNets(function(own){if(run!==seeking)return;var usual=['192.168.0','192.168.1','192.168.2','192.168.100','10.0.0','172.20.10'].filter(function(n){return own.indexOf(n)<0}),jobs=[],i,p,n,busy=0,dead={},skip=sweeps++%3!==2;
+  if(location.port&&PORTS.indexOf(+location.port)<0)PORTS.unshift(+location.port);
+  for(p=0;p<PORTS.length;p++)jobs.push(location.hostname+':'+PORTS[p]);
+  function sweep(net,port){for(var h=1;h<255;h++)jobs.push(net+'.'+h+':'+port)}
+  for(p=0;p<PORTS.length;p++)for(n=0;n<own.length;n++)sweep(own[n],PORTS[p]);
+  for(n=0;n<usual.length;n++)sweep(usual[n],8080);
+  function ask(){while(busy<32&&jobs.length&&run===seeking){var j=jobs.shift();if(!(skip&&dead[j.split(':')[0]]))one(j)}if(!jobs.length&&!busy&&run===seeking){seeking=0;macList();setTimeout(function(){if(off||choosing)seek()},20000)}}
+  // An address that stays silent has nobody there, so its other ports are skipped. Some firewalls stay silent too: every third round asks all.
+  function one(at){busy++;var x=new XMLHttpRequest(),over=false,t0=Date.now();function end(){if(over)return;over=true;busy--;if(x.status===0&&Date.now()-t0>1300)dead[at.split(':')[0]]=1;ask()}
+   x.open('GET','http://'+at+'/who');x.timeout=1500;x.onerror=x.ontimeout=end;x.onload=function(){var o=null;try{o=JSON.parse(x.responseText)}catch(e){}if(o&&(o.tellybeam||o.castmirror)&&run===seeking)macFound(at,o);end()};try{x.send()}catch(e){end()}}
+  ask()})}
+// Between the rounds: a Mac that starts casting again is mostly where it was, perhaps on another port.
+function seekKnown(){PORTS.forEach(function(p){var at=location.hostname+':'+p,x=new XMLHttpRequest();if(at===location.host)return;x.open('GET','http://'+at+'/who');x.timeout=2500;
+ x.onload=function(){var o=null;try{o=JSON.parse(x.responseText)}catch(e){}if(o&&(o.tellybeam||o.castmirror)&&off)macFound(at,o)};try{x.send()}catch(e){}})}
+function macFound(at,o){for(var i=0;i<found.length;i++)if(found[i].id===o.id)return;if(found.length>4)return;found.push({at:at,id:String(o.id),name:String(o.name||'Mac').slice(0,40)});note('found a Mac');
+ // The Mac used before has only moved to another address: go there without asking, unless the person is choosing.
+ if(off&&!choosing&&myMac&&myMac.id===o.id&&at!==location.host){clearTimeout(goTimer);goTimer=setTimeout(function(){if(off&&!choosing)macOpen(at)},4000)}
+ macList()}
+function macOpen(at){if(at===location.host){if(choosing)macClose();return}clearTimeout(goTimer);location.href='http://'+at+'/'}
+function macRows(){var r=found.map(function(m){return {name:m.name,sub:m.at===location.host&&!off?'connected now':m.at,at:m.at}});if(choosing)r.push({name:'Close',sub:'',at:null});return r}
+function macList(){var box=el('ol'),r=macRows(),i,b,sm;box.innerHTML='';if(!off&&!choosing)return;
+ var p=document.createElement('p');p.textContent=found.length?(off&&!choosing&&myMac&&found.some(function(m){return m.id===myMac.id&&m.at!==location.host})?'Your Mac has a new address. Opening it now.':'Choose a Mac with up and down, then press OK.'):seeking?'Looking for Macs on this network...':'No other Mac is casting on this network. Looking again soon.';box.appendChild(p);
+ if(found.length||choosing)for(i=0;i<r.length;i++){b=document.createElement('div');b.className='mac';b.textContent=r[i].name;if(r[i].sub){sm=document.createElement('small');sm.textContent=r[i].sub;b.appendChild(sm)}b.onmouseover=(function(k){return function(){if(ctl==='free')macPick(k)}})(i);box.appendChild(b)}
+ macPick(Math.min(msel,Math.max(0,r.length-1)));fitOff()}
+function macPick(i){var b=el('ol').querySelectorAll('.mac'),n=b.length;if(!n)return;msel=(i+n)%n;for(var k=0;k<n;k++)b[k].className='mac'+(k===msel?' on':'')}
+function macGo(){var r=macRows()[msel];if(!r)return;clearTimeout(goTimer);if(!r.at)return macClose();macOpen(r.at)}
+function macChoose(){if(custom)customize(false);if(shown())hide();choosing=true;found=[];msel=0;seeking=0;el('oh').textContent='Macs on this network';el('o1').textContent='Every Mac that is casting with TellyBeam shows up here.';el('o2').textContent=el('o3').textContent='';el('o').style.display='block';cursor();seek();macList()}
+function macClose(){choosing=false;seeking=0;el('ol').innerHTML='';if(!off)el('o').style.display='none';else macList();cursor()}
+function macClick(e){var b=el('ol').querySelectorAll('.mac'),i;if(ctl!=='free')return macGo();for(i=0;i<b.length;i++)if(b[i].contains(e.target)){msel=i;return macGo()}}
+// Installing: browsers that can do it offer it through this event. The others only have their own menu for it.
+var offer=null,alone=!!(window.matchMedia&&(matchMedia('(display-mode: standalone)').matches||matchMedia('(display-mode: fullscreen)').matches&&!document.fullscreenElement)||navigator.standalone);
+window.addEventListener('beforeinstallprompt',function(e){e.preventDefault();offer=e});
+window.addEventListener('appinstalled',function(){offer=null;note('installed');banner('app','good','TellyBeam is installed','Open it from the home screen of this TV.',5000,1)});
+function appHow(){var u=navigator.userAgent;if(alone)return 'TellyBeam is installed on this TV.';if(offer)return 'Press OK to install TellyBeam on this TV.';
+ if(/Tizen|SMART-TV|SmartTV|Web0S|webOS|Opera TV|OPR\\/.*TV|InettvBrowser|Sony/i.test(u)&&!/Android/.test(u))return 'This browser cannot install pages. Save this page as a bookmark, and it opens from there.';
+ if(/Android/.test(u))return 'Open the browser\\'s own menu and choose Add to Home screen or Install.';
+ return 'Look for Install or Add to Home screen in the browser\\'s own menu, or save a bookmark.'}
+function appGo(){note('install: '+(offer?'asked':alone?'already':'by hand')+' secure='+!!window.isSecureContext);if(offer){try{offer.prompt()}catch(e){}offer=null}hint()}
+// Some TVs refuse Web Audio. Their video player still takes the sound on its own.
+function aacSound(run){var MS=window.MediaSource||window.WebKitMediaSource;if(!MS)return note('no way to play sound');
+ var a=tele=document.createElement('audio'),ms=new MS(),sb=null,from=0,base1=0,q=[],told=0,fails=0,film=0,rate=1,rateAt=0,rateC=0,stiff=false,fix=false;a.muted=!soundOn;
+ function hears(){return a.paused||a.seeking||!film?null:film+a.currentTime}
+ function pace(x){x=Math.round(x*100)/100;if(x===rate)return;rate=x;rateAt=wall();rateC=a.currentTime;try{a.playbackRate=x}catch(e){stiff=true}}
+ function dead(){return run!==soundRun}
+ function again(why){if(dead())return;note('sound player: '+why);quiet();if(++audioFails>8)return mute();var r=soundRun;setTimeout(function(){if((simple||auto)&&r===soundRun)sound()},2000)}
+ function feed(){if(!dead()&&sb&&!sb.updating&&q.length)try{sb.appendBuffer(q.shift())}catch(e){again('append '+e.name)}}
+ function ask(){if(dead())return;var x=new XMLHttpRequest();x.open('GET',base+'/aac?'+from+'&'+base1+'&'+Date.now());x.responseType='arraybuffer';x.timeout=8000;
+  x.onerror=x.ontimeout=function(){if(++fails>3)again('no reply');else setTimeout(ask,1000)};
+  x.onload=function(){if(dead())return;if(x.status!==200)return again('http '+x.status);fails=0;from=x.getResponseHeader('X-Next');base1=x.getResponseHeader('X-Base');film=+x.getResponseHeader('X-Film');q.push(new Uint8Array(x.response));feed();setTimeout(ask,0)};x.send()}
+ function tick(){if(dead())return;var b=a.buffered,d=Date.now();setTimeout(tick,200);if(a.error)return again('decode error '+a.error.code);if(!b.length)return;
+  var z=b.end(b.length-1),lag=z-a.currentTime,s0=b.start(b.length-1);
+  var f=following()?seen():null,e=hears(),off=0;
+  // Some players accept another speed but do not follow it. Those have to jump instead.
+  if(rate!==1&&!stiff&&!a.paused&&wall()-rateAt>1.5){var did=(a.currentTime-rateC)/(wall()-rateAt);if(Math.abs(did-1)<Math.abs(rate-1)*0.3){stiff=true;note('sound player: keeps its own speed, '+did.toFixed(2)+' for '+rate)}else{rateAt=wall();rateC=a.currentTime}}
+  if(a.currentTime<s0||lag>3)a.currentTime=Math.max(s0,z-0.35);
+  else if(f!==null&&e!==null){off=e-(f-sync/1000);if(Math.abs(off)>0.05||glide&&Math.abs(off)>0.02)fix=true;else if(Math.abs(off)<0.015)fix=false;
+   if((stiff&&Math.abs(off)>0.15||Math.abs(off)>1.6)&&a.currentTime-off>s0&&a.currentTime-off<z-0.05){note('sound jumped '+off.toFixed(2)+'s');pace(1);a.currentTime-=off}
+   else pace(fix&&!stiff?1-(off>0?1:-1)*Math.min(0.15,Math.max(0.03,Math.abs(off)*0.6)):1)}
+  else{if(lag>0.75)fix=true;else if(lag<0.5)fix=false;if(stiff&&lag>0.9)a.currentTime=Math.max(s0,z-0.35);pace(fix&&!stiff?1.15:1)}
+  ear=hears;
+  if(a.paused&&z-s0>0.3){var p=a.play();if(p&&p['catch'])p['catch'](function(){})}
+  if(!a.paused)soundLag=Math.min(1.2,lag);W0.snd='video player, '+lag.toFixed(2)+' s ahead';
+  if(a.currentTime-b.start(0)>20&&!sb.updating)try{sb.remove(0,a.currentTime-8)}catch(e){}
+  if(d-told>10000){told=d;note('sound through the video player, at '+a.currentTime.toFixed(1)+'s ahead '+lag.toFixed(2)+'s'+(a.paused?' paused':'')+(soundOn?'':' (off)'))}}
+ ms.addEventListener('sourceopen',function(){if(sb||dead())return;try{sb=ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"')}catch(e){return again('open '+e.name)}sb.addEventListener('updateend',feed);ask();tick()});
+ a.src=URL.createObjectURL(ms)}
+// Quick mode: the Mac pushes just the parts of the screen that changed, over one open connection.
+var cv=document.getElementById('c'),cx=null,wsFails=0;
+function tiles(run){
+ var ws,q=[],n=0,t0=Date.now(),lastAt=t0,first=true,timer=0,wait=0,due=0,watch=0;
+ if(!cx)try{cx=cv.getContext('2d',{alpha:false})}catch(e){}if(!cx)return plain(run);
+ try{ws=new WebSocket('ws://'+location.host+base+'/ws')}catch(e){return plain(run)}
+ ws.binaryType='arraybuffer';link=ws;ws.onopen=function(){ws.send('pointer');if(auto)ws.send('auto')};
+ function gone(){return run!==picRun}
+ function end(){clearInterval(watch);clearTimeout(timer);ws.onclose=ws.onmessage=ws.onerror=null;try{ws.close()}catch(e){}q=[]}
+ function drain(){clearTimeout(timer);if(gone())return end();
+  while(q.length&&!q[0].left){var m=q[0],w=held(m);if(w>4){timer=setTimeout(drain,w);return}
+   q.shift();var w0=Date.now();var area=0;if(m.film)drawn=m.film;for(var i=0;i<m.p.length;i++){var p=m.p[i];area+=p.w*p.h;if(p.ok)cx.drawImage(p.im,p.x,p.y,p.w,p.h);URL.revokeObjectURL(p.u)}
+   paintSoon();if(first){first=false;wsFails=0;live()}if(simple&&top0!=='c'&&(!auto||area>cv.width*cv.height*0.9))reveal()
+   W0.draw+=Date.now()-w0;W0.n++;n++;if(!m.told)tell(m)}}
+ flow={go:function(){due=0;for(var i=0;i<q.length;i++)q[i].due=0;drain()},drop:function(){due=0;for(var i=0;i<q.length;i++)for(var k=0;k<q[i].p.length;k++)URL.revokeObjectURL(q[i].p[k].u);q=[]}};
+ // On the way to smooth video a picture waits for its own sound. Pictures start out ahead of it, and lose that lead within a second.
+ function held(m){if(!glide)return m.due-Date.now();var h=ear?ear():null;if(h===null||!m.film)return 0;
+  var a=m.film-h-sync/1000;if(early===null)early=Math.max(0,a);a-=early*Math.max(0,1-(wall()-glide)/1.1);return a>0.004?Math.max(5,Math.min(100,a*1000)):0}
+ function tell(m){m.told=true;try{ws.send('a'+m.id)}catch(e){}}
+ ws.onmessage=function(e){if(gone())return end();lastAt=Date.now();W0.by+=e.data.byteLength;
+  var d=new DataView(e.data),c=d.getUint8(5),o=6,m={at:lastAt,id:d.getUint32(0,true),left:c,p:[],due:0};if(!c){var say=e.data.byteLength>6?d.getUint8(6):9;if(say===2){if(!newsT)newsT=setTimeout(function(){newsT=0;hi(function(){})},120)}else if(say===3)pointAt(d.getUint16(7,true),d.getUint16(9,true),d.getUint16(11,true));else if(say===4)pointIs(d,e.data);else if(auto&&say<2)turn(say===1);return}
+  // While a film plays, its picture waits for its sound. Everything else shows at once.
+  var age=d.getUint8(4);
+  m.film=d.getUint32(e.data.byteLength-4,true)/1000;if(auto)due=0
+  else if(age&&soundOn&&soundLag)due=Math.max(due,lastAt+Math.max(0,soundLag*1000-30-5*age-sync));
+  m.due=due;q.push(m);
+  for(var i=0;i<c;i++)(function(){var p={x:d.getUint16(o,true),y:d.getUint16(o+2,true),w:d.getUint16(o+4,true),h:d.getUint16(o+6,true),im:new Image(),ok:false},z=d.getUint32(o+8,true);
+   p.u=URL.createObjectURL(new Blob([new Uint8Array(e.data,o+12,z)],{type:'image/jpeg'}));o+=12+z;m.p.push(p);
+   function done(ok){p.ok=ok;if(--m.left)return;W0.dec+=Date.now()-m.at;W0.last=c+(c>1?' areas, ':' area, ')+(e.data.byteLength/1024).toFixed(0)+' KB';if((glide||m.due>Date.now()+4)&&!m.told)tell(m);drain()}
+   p.im.onload=function(){done(true)};p.im.onerror=function(){done(false)};p.im.src=p.u})()};
+ ws.onclose=function(){end();if(gone())return;
+  hi(function(o,code){if(gone())return;if(!o||!o.live)return lost(o,code);
+   if(first&&++wsFails>2){note('no socket, using whole pictures');return plain(run)}W0.re++;if(!auto||simple)trouble();setTimeout(function(){if(!gone())tiles(run)},700)})};
+ watch=setInterval(function(){if(gone())return end();var d=Date.now();
+  if(d-lastAt>7000)return ws.onclose();
+  if(d-t0>10000&&auto&&!simple){n=0;t0=d}if(d-t0>10000){var x=since('note');note('pictures '+(1000*n/(d-t0)).toFixed(1)+' per second'+(x?', TV work: '+work(x):''));n=0;t0=d}},1000)}
+function pictures(why){if(simple&&!auto)return;leaveAuto();mode='quick';simple=true;top0='';if(!armed)soundOn=true;endVideo();cv.style.visibility='hidden';var run=++picRun;note('simple mode: '+why);
+ if(window.WebSocket&&window.Blob&&window.DataView&&!/[?&]whole/.test(location.search))tiles(run);else frames(run);
+ sound()}
+function frames(run){cv.style.visibility='hidden';
+ var a=im,b=document.getElementById('j'),n=0,t0=Date.now(),wd=0,id=0;
+ function next(){clearTimeout(wd);if(run!==picRun)return;wd=setTimeout(next,5000);b.src=base+'/frame?'+(++id)+'-'+Date.now()+'&id='+SID+'&d='+(soundOn&&soundLag?Math.max(0,Math.round(soundLag*1000-60-sync)):0)}
+ a.onload=b.onload=function(){if(run!==picRun||this!==b)return;b.style.visibility='visible';a.style.visibility='hidden';live();var x=a;a=b;b=x;
+  n++;if(Date.now()-t0>10000){note('pictures '+(1000*n/(Date.now()-t0)).toFixed(1)+' per second');n=0;t0=Date.now()}next()};
+ a.onerror=b.onerror=function(){if(run!==picRun)return;clearTimeout(wd);hi(function(o,code){if(run!==picRun)return;if(!o||!o.live)return lost(o,code);trouble();wd=setTimeout(next,1500)})};
+ next()}
+function smooth(){leaveAuto();mode='smooth';picRun++;quiet();simple=false;top0='v';v.muted=!soundOn;cv.style.visibility=im.style.visibility=document.getElementById('j').style.visibility='hidden';v.style.display='';extra=0;video()}
+// Old TV players stall in different ways, so each failure moves on to a gentler way of feeding them.
+// n: least frames per piece; k: pieces start with a full picture; s: picture and sound in separate buffers.
+var ways=[{n:1,hold:0.5,max:2.5,a:1,k:1,s:1},{n:24,hold:1.5,max:5,a:1,k:1,s:1},{n:24,hold:1.5,max:5,a:1,k:1,s:0},{n:24,hold:1.5,max:5,a:0,k:1,s:0}],way=0,extra=0,netTries=0,hiccups=0
+// Start with what worked last time on this TV.
+// A gentler way costs over a second of delay, so try the faster one again after a day.
+try{way=Math.min(3,+localStorage.getItem('way3')||0);if(way&&Date.now()-(+localStorage.getItem('way3At')||0)>86400000){way--;localStorage.setItem('way3At',Date.now())}}catch(e){}
+function failed(why,ran){W0.re++;note('problem way '+way+' after '+(ran/1000).toFixed(0)+'s: '+why);
+ trouble(why.indexOf('network')!==0);var g=gen;
+ // A lost connection is not the player's fault, so ask the Mac first.
+ hi(function(o,code){if(g!==gen||off)return;if(!o||!o.live)return lost(o,code);
+  // A player that stumbles while it starts says little about this TV; three times in a row does.
+  if(ran<2500&&why.indexOf('network')&&++hiccups<3)netTries=0;
+  else if(ran<60000&&(why.indexOf('network')||++netTries>4)){way++;netTries=0}
+  if(way>=ways.length)return pictures('every way stalled');
+  setTimeout(function(){if(g===gen)video()},1000)})}
+function video(){
+ if(simple)return;
+ var MS=window.MediaSource||window.WebKitMediaSource;if(!MS)return pictures('no MediaSource');
+ var W=ways[way],me=++gen,ms=new MS(),sb=null,bufs=[],xhr=null,from=0,base0='',timer=0,over=false,started=false;
+ var now=Date.now(),born=now,lastEnd=-1,endAt=now,lastC=-1,moveAt=now,replyAt=now,appendAt=now,seekAt=0,replies=0,appends=0,seeks=0,reportC=0,reportAt=0,waits=0,saved=false,got=0,took=0,piece=0,calmAt=now;
+ function list(b){var x=[],i;for(i=0;i<b.length&&i<4;i++)x.push(b.start(i).toFixed(2)+'-'+b.end(i).toFixed(2));return '['+x.join(' ')+']'}
+ function state(){var d=Date.now(),x='',i;for(i=0;i<bufs.length;i++)x+=' sb'+i+list(bufs[i].b.buffered)+(bufs[i].b.updating?'updating':'')+'q'+bufs[i].q.length;
+  return 'pos '+v.currentTime.toFixed(2)+' buf '+list(v.buffered)+x+' rs'+v.readyState+(v.seeking?' seeking':'')+(v.paused?' paused':'')+' ms='+ms.readyState+' replies '+replies+' ('+(d-replyAt)+'ms ago) appends '+appends+' ('+(d-appendAt)+'ms ago) seeks '+seeks}
+ function end(why){if(over)return;var st='';try{st=why?state():''}catch(e){}over=true;clearInterval(timer);try{if(xhr)xhr.abort()}catch(e){}if(why&&me===gen)failed(why+'; '+st,Date.now()-born)}
+ if(stop)stop();stop=function(){end()};
+ eye=function(){return started&&!over&&!v.seeking?+base0+v.currentTime:null};eyeOff=null;
+ function feed(o){if(over||o.b.updating||!o.q.length)return;var q=o.q;
+  // One piece per append.
+  try{o.b.appendBuffer(q.shift());appends++}catch(e){end('append '+e.name)}}
+ function open(type){var o={b:ms.addSourceBuffer(type),q:[]};o.b.addEventListener('updateend',function(){appendAt=Date.now();feed(o)});bufs.push(o)}
+ function tick(){
+  if(over||!sb)return;if(v.error)return end('decode error '+v.error.code);
+  var d=Date.now(),b=v.buffered,c=v.currentTime;
+  if(b.length){var a=b.start(b.length-1),z=b.end(b.length-1);
+   if(z!==lastEnd){lastEnd=z;endAt=d}
+   if(c!==lastC){lastC=c;moveAt=d}
+   var hold=Math.max(W.hold,piece+0.25)+extra,lag=z-c;W0.size=v.videoWidth+' x '+v.videoHeight;W0.vid=lag.toFixed(2)+' s waiting here, reserve '+hold.toFixed(1)+' s, '+waits+' pauses';
+   // Too far behind: a fresh start is quicker and safer on old players than jumping.
+   if(started&&lag>Math.max(W.max,hold+1.5)+extra&&d-born>8000){note('catching up from '+lag.toFixed(1)+'s');return video()}
+   if(!started&&!v.seeking&&z-a>=hold&&d-seekAt>2500&&c<a-(d-moveAt>2000?0:0.05)){seekAt=d;seeks++;v.currentTime=Math.max(a,z-hold)}
+   // Ran dry: pause until there is a reserve again, and keep a slightly bigger one from now on.
+   if(started&&!v.paused&&lag<0.04){v.pause();waits++;calmAt=d;waitN=d-waitAt>60000?1:waitN+1;if(waitN===1)waitAt=d;if(waitN===2)banner('wait','wifi','Waiting for the network','The video pauses briefly to catch up.',4000,1);if(extra<1.2)extra+=0.2}
+   if(extra>0&&d-calmAt>60000){calmAt=d;extra=Math.max(0,extra-0.2)}
+   if(started&&!v.paused){var rate=lag>hold+0.6?1.05:1;if(v.playbackRate!==rate)try{v.playbackRate=rate}catch(e){}}
+   if(!saved&&started&&d-born>20000){saved=true;hiccups=0;try{localStorage.setItem('way3',way);if(way)localStorage.setItem('way3At',Date.now())}catch(e){}}
+   if(v.paused&&c>=a-0.05&&lag>=hold){var p=v.play();if(p&&p['catch'])p['catch'](function(){})}
+   if(!started&&!v.paused&&!v.seeking&&v.readyState>2){started=true;reportC=c;reportAt=d-7000;note('playing way '+way+' '+v.videoWidth+'x'+v.videoHeight+(W.a?'':' without sound'));onTop();live();var vh=v.videoHeight,dd=Date.now();
+    if(tall0&&vh!==tall0&&dd-sizeAt>30000){sizeAt=dd;banner('size',vh>tall0?'good':'wifi',vh>tall0?'Sharper picture':'Picture lowered','Now '+vh+'p'+(vh>tall0?'.':', to keep the video smooth.'),3500,0)}tall0=vh}
+   if(started&&d-reportAt>=10000){var qy=v.getVideoPlaybackQuality?v.getVideoPlaybackQuality():{};
+    note('way '+way+' lag '+(z-c).toFixed(2)+'s moved '+(c-reportC).toFixed(1)+'s dropped '+qy.droppedVideoFrames+'/'+qy.totalVideoFrames+' waits '+waits+' reserve '+hold.toFixed(1)+' kbps '+(took>0?Math.round(got*8/took):0)+' at '+((+base0)+c).toFixed(3));reportC=c;reportAt=d;got=took=0}
+   if(c-b.start(0)>20)for(var i=0;i<bufs.length;i++)if(!bufs[i].b.updating&&!bufs[i].q.length)try{bufs[i].b.remove(0,c-8)}catch(e){}}
+  if(d-endAt>7000)end('no new data');else if(d-moveAt>7000)end('picture stuck')}
+ ms.addEventListener('sourceopen',function(){if(!sb&&!over&&!xhr)ask()});
+ function ask(){if(over)return;xhr=new XMLHttpRequest();xhr.open('GET',base+'/seg?'+from+'&b='+base0+'&n='+W.n+'&a='+W.a+'&k='+W.k+'&s='+W.s+'&o='+sync+'&t='+Date.now());xhr.responseType='arraybuffer';xhr.timeout=8000;
+  xhr.onerror=function(){end('network error')};xhr.ontimeout=function(){end('network timeout')};
+  var h0=0;xhr.onreadystatechange=function(){if(this.readyState===2)h0=Date.now()};
+  xhr.onload=function(){if(over)return;if(xhr.status===409)return video();     // new picture size
+   if(h0&&xhr.response&&xhr.response.byteLength>20000){got+=xhr.response.byteLength;took+=Math.max(1,Date.now()-h0)}
+   if(xhr.status!==200)return end('http '+xhr.status);
+   replies++;W0.n++;W0.by+=xhr.response.byteLength;replyAt=Date.now();from=xhr.getResponseHeader('X-Next');
+   base0=xhr.getResponseHeader('X-Base');if(+xhr.getResponseHeader('X-Angle')!==angleN)hi(function(){});
+   piece=Math.max(Math.min(1.1,+xhr.getResponseHeader('X-Seconds')||0),piece*0.95);
+   if(!sb){var co=xhr.getResponseHeader('X-Codecs').split(', '),types=W.s?['video/mp4; codecs="'+co[0]+'"']:['video/mp4; codecs="'+co.join(', ')+'"'];
+    if(W.s&&co[1])types.push('audio/mp4; codecs="'+co[1]+'"');
+    try{for(var i=0;i<types.length;i++){if(!MS.isTypeSupported(types[i]))return end('unsupported '+types[i]);open(types[i])}}catch(e){return end('addSourceBuffer '+e.name)}
+    sb=true;endAt=moveAt=Date.now()}
+   var all=xhr.response,cut=+xhr.getResponseHeader('X-Split');
+   if(bufs.length>1){bufs[0].q.push(new Uint8Array(all,0,cut));bufs[1].q.push(new Uint8Array(all,cut));feed(bufs[0]);feed(bufs[1])}
+   else{bufs[0].q.push(new Uint8Array(all));feed(bufs[0])}
+   setTimeout(ask,0)};
+  xhr.send()}
+ timer=setInterval(tick,200);v.src=URL.createObjectURL(ms);
+ setTimeout(function(){if(!sb)end('did not start')},12000)}
+function isFull(){return !!(document.fullscreenElement||document.webkitFullscreenElement)}
+function setFull(on){var d=document,e=d.documentElement,f=on?(e.requestFullscreen||e.webkitRequestFullscreen):(d.exitFullscreen||d.webkitExitFullscreen);
+ if(f&&isFull()!==on){var p=f.call(on?e:d);if(p&&p['catch'])p['catch'](function(){})}}
+function setSound(on){soundOn=on;mute();if(gain)gain.gain.value=on?1:0;if(tele){tele.muted=!on;if(on&&tele.paused){var pp=tele.play();if(pp&&pp['catch'])pp['catch'](function(){})}}if(on&&ctx&&ctx.resume)try{ctx.resume()}catch(e){}}
+function full(){armed=true;setSound(true);setFull(true);clear('link')}
+
+// Menu for a TV remote. Many remotes move a mouse pointer: moving it opens the menu, and OK clicks. Others send arrow keys.
+// The first OK is always sound and full screen.
+var menu=el('m'),mt=el('mt'),sel=0,menuTimer=0,noted=0,custom=false,sync0=0;
+// What the person can change. It is kept on this TV.
+var LOOK={accent:0,size:0,pos:0,glass:0,clock:1,anim:1,dev:0,ctl:0,tell:0};
+var accents=[['Blue','#0a84ff'],['Purple','#bf5af2'],['Pink','#ff375f'],['Orange','#ff9f0a'],['Green','#30d158'],['White','#ffffff']];
+var opts=[{k:'accent',t:'Color',v:accents.map(function(a){return a[0]}),h:'Changes the highlight color.'},
+ {k:'size',t:'Text size',v:['Standard','Large','Extra large'],h:'Larger text is easier to read from the sofa.'},
+ {k:'pos',t:'Menu position',v:['Bottom','Top'],h:'Move the menu away from what you are watching.'},
+ {k:'glass',t:'Background',v:['Glass','Clear','Solid'],h:'Solid is the easiest to read.'},
+ {k:'clock',t:'Clock',v:['Off','On'],h:'Shows the time in this menu.'},
+ {k:'anim',t:'Animations',v:['Off','On'],h:'Turn off if the menu feels slow.'},
+ {k:'sync',t:'Sound timing',h:'Use this if sound and picture do not match. Each step is 0.05 s.'},
+ {k:'tell',t:'Notifications',v:['All','Important','Off'],h:'Important shows only problems and advice.'},
+ {k:'ctl',t:'Remote control',v:['Automatic','Arrows','Pointer'],h:''},
+ {k:'seat',t:'Viewing angle',a:'Match my seat',h:'Matches the picture to where you sit. Takes about a minute. Press OK.'},
+ {k:'macs',t:'Other Macs',a:'Find',h:'Shows every Mac that is casting on this network. Press OK.'},
+ {k:'app',t:'Install on this TV',a:'How',h:''},
+ {k:'dev',t:'Developer info',v:['Off','On'],h:'Shows live details about the stream.'},
+ {k:'reset',t:'Reset to standard',h:'Puts everything here back as it was. Press OK.'},
+ {k:'done',t:'Done',h:'Back to the menu. Press OK.'}];
+try{var kept=JSON.parse(localStorage.getItem('look')||'{}');for(var kk in LOOK)if(kept[kk]>=0&&kept[kk]<9)LOOK[kk]=kept[kk]|0}catch(e){}
+function dress(){var c=accents[LOOK.accent]||accents[0];document.documentElement.className='s'+LOOK.size+' p'+LOOK.pos+' k'+LOOK.glass+(LOOK.anim?' an':'')+(LOOK.dev?' dv':'')+(custom?' cu':'');
+ try{document.documentElement.style.setProperty('--a',c[1])}catch(e){}dev()}
+// Live details, once a second and only while they are on.
+var devTimer=0,rtcList='checking';
+function dev(){var on=LOOK.dev===1;el('d').style.display=on?'block':'none';if(!on){clearInterval(devTimer);devTimer=0;return}if(!devTimer){since('dev');devTimer=setInterval(details,1000);setTimeout(details,0)}}
+function details(){hi(function(){});var o=last||{},x=since('dev')||{rate:0,mbps:0,dec:0,draw:0,busy:0},L=[];function add(a,b){L.push((a+'            ').slice(0,12)+b)}
+ if(off)add('Mac','not connected');
+ if(simple){add('Mode',(auto?'auto, now ':'')+'quick, '+(cv.style.visibility==='visible'?'changed areas only':'whole pictures'));
+  add('Delay',o.late?o.late.toFixed(2)+' s from Mac to TV':'measuring');add('Updates',x.rate.toFixed(0)+' a second, '+x.mbps.toFixed(1)+' Mbps');
+  add('Last update',W0.last);add('Quality',(o.moving||'')+' while moving, 1080p when still');
+  add('Connection',o.link?'about '+o.link.toFixed(0)+' Mbps':'measuring');add('Sound',soundOn?W0.snd:'off');add('TV work',work(x))}
+ else{add('Mode',(auto?'auto, now ':'')+'smooth video, H.264, way '+way);add('Delay',W0.vid);add('Picture',W0.size+', '+x.mbps.toFixed(1)+' Mbps');
+  add('Quality',o.enc||'');add('Connection',o.net?'about '+o.net+' Mbps':'measuring');add('Sound',soundOn?'in the video':'off');add('TV work','the video player decodes, page busy '+x.busy.toFixed(0)+'%')}
+ add('Remote',CTL[ctl]);add('Pointer',mpOn?'drawn by this TV':'in the picture');if(AN)add('Angle',(isRaw()?'this TV':'the Mac')+(cost?', '+cost.toFixed(1)+' ms here':''));add('Mac work',(o.cpu||0)+'% of one core');add('WebRTC',rtcList.replace(/ [0-9a-f]{6}/gi,'').split(', ').filter(function(x,i,l){return l.indexOf(x)===i}).join(', '));add('Reconnects',W0.re);add('Version',(o.app||'')+', page '+PW+' x '+PH+' at '+(window.devicePixelRatio||1)+'x');
+ el('d').textContent=L.join('\\n');fitDev()}
+// One size unit for every TV. Browsers report anything from 640 to 3840 across for the same picture, so text and spacing follow
+// the visible page, never fixed pixels. Whatever still does not fit (other fonts, large text settings) is then made smaller.
+var PW=0,PH=0,unit=100,sized='',sizes=0,devLen=0;
+function fit(){var e=document.documentElement,w=window.innerWidth||e.clientWidth,h=window.innerHeight||e.clientHeight;if(!w||!h)return;
+ var up=h>w;PW=w;PH=h;unit=up?Math.min(w/8,h/12):Math.min(w/19.2,h/10.8);e.style.fontSize=unit.toFixed(2)+'px';
+ document.body.className=up?'up':'';fitMenu();fitOff();fitBanner();if(SEAT)seatDraw();
+ var z=w+'x'+h;if(z!==sized&&sizes++<8){sized=z;note('page '+z+' at '+(window.devicePixelRatio||1)+'x, unit '+unit.toFixed(1))}}
+function squeeze(box,text,maxW,maxH){text.style.fontSize='';
+ for(var i=0;i<5;i++){var k=Math.min((maxW+2)/Math.max(box.offsetWidth,box.scrollWidth),(maxH+2)/Math.max(box.offsetHeight,box.scrollHeight));if(!(k<1))return;
+  text.style.fontSize=(parseFloat(getComputedStyle(text).fontSize)*k*0.99).toFixed(2)+'px'}}
+function fitMenu(){if(shown())squeeze(el('mp'),menu,PW*0.94,PH*0.88);devLen=0;fitDev()}
+function fitDev(){var d=el('d'),n=d.textContent.length;if(d.style.display==='none'||n<=devLen)return;devLen=n;var up=PH>PW,w=PW*0.92,h=PH*0.9;
+ d.style.visibility='';if(shown()){var b=el('mp').getBoundingClientRect();if(custom&&!up)w=b.left-PW*0.055;else{h=(LOOK.pos?PH-b.bottom:b.top)-PH*0.08;if(h<PH*0.2){d.style.visibility='hidden';return}}}
+ squeeze(d,d,w,h)}
+function fitOff(){var o=el('o');if(o.style.display!=='none')squeeze(o,o,PW,PH)}
+// Some TV browsers change the page size without saying so, for example when their address bar goes away.
+setInterval(function(){var e=document.documentElement;if(PW&&((window.innerWidth||e.clientWidth)!==PW||(window.innerHeight||e.clientHeight)!==PH))fit()},1000);
+window.addEventListener('resize',fit);window.addEventListener('orientationchange',function(){setTimeout(fit,300)});window.addEventListener('load',fit);
+dress();
+var bt=[],rw=[];
+function hover(i,row){return function(){if(ctl==='free'&&custom===row&&shown())pick(i)}}
+for(var bi=0;bi<6;bi++){bt.push(el('b'+bi));bt[bi].onmouseover=hover(bi,false)}
+for(var ri=0;ri<opts.length;ri++){var rd=document.createElement('div');rd.className='row';rd.innerHTML='<span></span><b></b>';rd.firstChild.textContent=opts[ri].t;rd.onmouseover=hover(ri,true);el('r1').appendChild(rd);rw.push(rd)}
+function shown(){return menu.style.display!=='none'}
+function values(){for(var i=0;i<opts.length;i++){var o=opts[i],b=rw[i].lastChild,x='';
+  if(o.v)x=o.v[LOOK[o.k]]||o.v[0];else if(o.a)x=o.k==='app'?(alone?'Installed':offer?'Install':'How'):o.a;else if(o.k==='sync')x=sync?Math.abs(sync)/1000+' s '+(sync>0?'later':'earlier'):'Normal';
+  b.textContent=(o.v||o.k==='sync')?'‹  '+x+'  ›':x;
+  if(o.k==='accent')b.insertBefore(document.createElement('i'),b.firstChild)}}
+function change(d){var o=opts[sel];if(!o)return;
+ if(o.k==='sync')sync=Math.max(-400,Math.min(400,sync+50*d));
+ else if(o.v){LOOK[o.k]=(LOOK[o.k]+d+o.v.length)%o.v.length;keep()}
+ values();stay()}
+function keep(){dress();try{localStorage.setItem('look',JSON.stringify(LOOK))}catch(e){}label();fitMenu()}
+function customize(on){custom=on;dress();el('r0').style.display=on?'none':'';el('r1').style.display=on?'':'none';
+ if(on){sync0=sync;values()}
+ else if(sync!==sync0){try{localStorage.setItem('sync',sync)}catch(e){}note('sound timing '+sync);sync0=sync;if(simple)sound();else video()}
+ label();fitMenu()}
+function hide(){if(custom)customize(false);menu.style.display='none';next();devLen=0;fitDev();document.body.style.cursor='none';clearTimeout(menuTimer);if(document.activeElement&&document.activeElement.blur)document.activeElement.blur()}
+function hint(){var x=[isFull()?'Press OK to leave full screen.':'Press OK to fill the whole screen.',
+  soundOn?'The Mac\\'s sound plays here. Press OK to turn it off.':'Sound is off. Press OK to play the Mac\\'s sound on this TV.',
+  mode==='auto'?'Auto: quick while you use the mouse, smooth when you stop. OK: Quick only.':mode==='quick'?'Quick: always fast, best for working. Press OK for Smooth only.':'Smooth: always best for films, slower mouse. Press OK for '+(canAuto?'Auto.':'Quick.'),
+  'Color, text size, position, sound timing and more.','Press OK if the picture is stuck.','Closes this menu. Casting goes on.'];
+ var oo=opts[sel<0?0:sel];el('mh').textContent=custom?(oo&&oo.k==='app'?appHow():oo&&oo.k==='ctl'?'In use now: '+CTL[ctl]+'.':oo?oo.h:''):sel<0?'':!armed&&sel===0?'Press OK for sound and full screen.':x[sel]}
+function pick(i){var tall=el('mp').offsetHeight;var set=custom?rw:bt,n=set.length;sel=(i+n)%n;for(var k=0;k<n;k++){set[k].className=(custom?'row ':'')+(k===sel?'on':'')}hint();if(el('mp').offsetHeight>tall)fitMenu();stay()}
+function stay(){clearTimeout(menuTimer);menuTimer=setTimeout(hide,custom?30000:ctl==='free'?5000:10000)}
+// The name of a button never changes. Its state is written below it, and only things that are on get the color.
+function text(i,x,state,on){var b=bt[i];b.querySelector('span').textContent=x;b.lastChild.textContent=state||'';if(on)b.setAttribute('data-hot','1');else b.removeAttribute('data-hot')}
+function label(){var d=new Date(),h=d.getHours(),m=d.getMinutes();
+ mt.textContent=custom?'Customize':(mode==='auto'?'Auto is on: '+(simple?'quick now':'smooth now'):simple?'Quick mode is on':'Smooth video is on')+(last&&last.late&&simple?' · about '+last.late.toFixed(2)+' s behind the Mac':'');
+ el('mc').textContent=LOOK.clock?h+':'+(m<10?'0':'')+m:'';
+ var w=!custom&&last&&last.tip||'';el('mw').textContent=w;el('mw').style.display=w?'':'none';
+ var f=isFull();text(0,'Full screen',f?'On':'Off',f);text(1,'Sound',soundOn?'On':'Off',soundOn);text(2,'Picture mode',mode==='auto'?'Auto':mode==='quick'?'Quick':'Smooth');text(3,'Customize');text(4,'Reconnect');text(5,'Close menu')}
+var mx=-1,my=-1,lastMove=0,lastStep=0,ax=0,ay=0,spent=false,told2=0;
+// Remotes come in three kinds, and some TVs can switch between them at any time, so every press is judged afresh:
+// keys: arrow buttons send keys. push: arrow buttons nudge a pointer, always exactly along one axis. free: a real pointer (air mouse,
+// mouse, touch), which soon moves diagonally.
+var TV=!/Macintosh|Windows NT|CrOS/.test(navigator.userAgent)||/[?&]tv/.test(location.search);
+var CTL={keys:'arrow buttons',push:'arrow buttons that move a pointer',free:'pointer'},ctl=TV?'push':'free',diag=[],straight=0,keyAt=0,okAt=0,clickAt=0,twin=false,pend=0;
+try{var kc=localStorage.getItem('ctl');if(CTL[kc])ctl=kc}catch(e){}
+function cursor(){document.body.style.cursor=(shown()||SEAT||listOn())&&ctl==='free'?'':'none'}
+function under(){var e=document.elementFromPoint(mx,my),set=custom?rw:bt;if(e)for(var i=0;i<set.length;i++)if(set[i].contains(e))return i;return -1}
+function setCtl(c){if(c===ctl)return;ctl=c;note('remote: '+c);try{localStorage.setItem('ctl',c)}catch(e){}cursor();if(!shown())return;
+ if(c==='free'){var i=under();if(i>=0)pick(i)}else pick(sel<0?0:sel)}
+function kind(dx,dy,now){if(LOOK.ctl)return LOOK.ctl===2?'free':'push';
+ if(dx&&dy){straight=0;diag.push(now);while(now-diag[0]>1000)diag.shift();if(diag.length>2)return 'free'}
+ else if(now-lastMove>220&&++straight>3&&TV)return 'push';
+ return ctl==='free'?'free':'push'}
+function show(){label();hush();menu.style.display='block';cursor();if(ctl==='free'){pick(0);sel=-1;bt[0].className='';hint();var i=under();if(i>=0)pick(i)}else pick(0);fitMenu()}
+function push(dx,dy){var d=Date.now(),fresh=d-lastMove>220;if(told2<16){told2++;note('pointer '+dx+','+dy+' after '+Math.min(9999,d-lastMove)+'ms')}
+ lastMove=d;if(fresh){ax=ay=0;spent=false}ax+=dx;ay+=dy;if(spent)return;
+ // The first movement of a push is one step; holding the button repeats.
+ var far=Math.max(Math.abs(ax),Math.abs(ay));if(!fresh&&(far<PW/32||d-lastStep<300))return;
+ var side=Math.abs(ax)>=Math.abs(ay),fwd=side?ax>0:ay>0;ax=ay=0;lastStep=d;
+ if(SEAT)return seatMove(side,fwd);
+ if(listOn()&&!shown()){if(!side)macPick(msel+(fwd?1:-1));else if(!choosing){show();spent=true}return}
+ if(!shown()){show();spent=true}
+ else move(side,fwd)}
+// In the menu: left and right choose a button, up and down close it. In Customize: up and down choose a line, left and right change it.
+function move(side,fwd){if(custom){if(side)change(fwd?1:-1);else pick(sel+(fwd?1:-1))}else if(side)pick(sel+(fwd?1:-1));else{hide();spent=true}}
+// Browsers also report a move when the page changes under a still pointer, so compare positions.
+document.addEventListener('mousemove',function(e){var far=Math.abs(e.clientX-mx)+Math.abs(e.clientY-my);if(mx<0){mx=e.clientX;my=e.clientY;return}
+ if(far<(ctl==='free'&&!TV?4:Math.max(1,PW/960)))return;var dx=e.clientX-mx,dy=e.clientY-my,now=Date.now();mx=e.clientX;my=e.clientY;
+ if(now-keyAt<400)return;        // this TV sends a key and moves its pointer for the same press
+ var k=kind(dx,dy,now);setCtl(k);
+ if(k==='free'){lastMove=now;clearTimeout(pend);pend=0;if(SEAT||listOn()&&!shown()){cursor();return}if(shown())stay();else show();return}
+ if(!twin)return push(dx,dy);
+ if(!pend)pend=setTimeout(function(){pend=0;twin=false;push(dx,dy)},130)});      // no key came along: the TV has changed its mode
+document.addEventListener('touchstart',function(e){var p=e.touches&&e.touches[0];if(!p||LOOK.ctl===1)return;mx=p.clientX;my=p.clientY;keyAt=Date.now();setCtl('free')});
+function choose(i){
+ if(custom){var o=opts[i];if(o.k==='done'){customize(false);return pick(3)}
+  if(o.k==='reset'){LOOK={accent:0,size:0,pos:0,glass:0,clock:1,anim:1,dev:0,ctl:0,tell:0};sync=0;keep();values();return stay()}
+  if(o.k==='seat')return seatOpen();if(o.k==='macs')return macChoose();if(o.k==='app'){sel=i;return appGo()}
+  sel=i;return change(1)}
+ if(i===0&&!armed){full();return hide()}armed=true;note('menu: '+bt[i].querySelector('span').textContent+' '+bt[i].lastChild.textContent);
+ if(i===0)setFull(!isFull());
+ if(i===1)setSound(!soundOn);
+ if(i===2){setMode(mode==='auto'?'quick':mode==='quick'?'smooth':canAuto?'auto':'quick');label();return pick(2)}
+ if(i===3){customize(true);return pick(0)}
+ if(i===4){if(off){hi(function(o){if(o&&o.live&&off)back()});return hide()}state0='lost';if(way>=ways.length)way=0;if(mode==='auto')autoStart();else if(simple){simple=false;pictures('reconnect')}else video()}
+ if(i===1){label();pick(1)}else hide()}
+document.addEventListener('click',function(e){var now=Date.now();if(now-okAt<400)return;clickAt=now;if(SEAT){lastMove=now;return seatClick(e)}if(listOn()&&!shown()){lastMove=now;return macClick(e)}
+ if(ctl!=='free'&&shown()){lastMove=now;spent=true;return choose(sel<0?0:sel)}
+ if(shown()){var set=custom?rw:bt;for(var i=0;i<set.length;i++)if(set[i].contains(e.target)){
+   // On a line with a value, the left arrow goes back.
+   var vb=custom&&set[i].lastChild.getBoundingClientRect();if(vb&&vb.width&&(opts[i].v||opts[i].k==='sync')&&e.clientX>=vb.left&&e.clientX<vb.left+vb.width/2){sel=i;change(-1);return pick(i)}
+   choose(i);if(custom&&shown())pick(sel);return}}
+ if(!armed){full();hide()}else if(!shown())show();else if(menu.contains(e.target))stay();else hide()});
+document.addEventListener('keydown',function(e){var k=e.keyCode,arrow=k>=37&&k<=40,ok=k===13||k===32,back=k===8||k===27||k===461||k===10009||k===166,used=true;
+ if(noted<12&&!arrow&&!ok){noted++;note('key '+k)}       // helps to learn what this remote sends
+ var now=Date.now();if(ok){if(now-clickAt<400)return e.preventDefault();okAt=now}
+ if(arrow){clearTimeout(pend);pend=0;keyAt=now;if(!twin&&ctl==='push'&&now-lastStep<150){twin=true;setCtl('keys');return e.preventDefault()}setCtl('keys')}
+ if(SEAT){if(arrow)seatMove(k===37||k===39,k>38);else if(ok)seatNext();else if(back)seatClose();return e.preventDefault()}
+ if(listOn()&&!shown()&&(ok||arrow||back&&choosing)){if(ok)macGo();else if(back)macClose();else if(k===38||k===40)macPick(msel+(k===40?1:-1));else if(!choosing)show();return e.preventDefault()}
+ if(shown()){if(sel<0)sel=0;if(arrow){if(custom)move(k===37||k===39,k>38);else pick(sel+(k>38?1:-1))}else if(ok)choose(sel);else if(back){if(custom){customize(false);pick(3)}else hide()}else used=false}
+ else if(ok&&!armed)full();else if(ok||arrow)show();else if(k===48||k===96)setMode('quick');else used=false;
+ if(used)e.preventDefault()});
+icon('tv');setInterval(function(){if(shown()){label();fitMenu()}},10000);
+fit();
+var nc=navigator.connection||{},MT=window.MediaSource;function can(c){try{return !!(MT&&MT.isTypeSupported('video/mp4; codecs="'+c+'"'))}catch(e){return false}}
+note('screen '+Math.round(screen.width*(window.devicePixelRatio||1))+' plays h264='+can('avc1.640028')+' hevc='+can('hvc1.1.6.L120.B0')+' av1='+can('av01.0.08M.08')+' vp9='+(MT?MT.isTypeSupported('video/webm; codecs="vp9"'):false)+' network='+(nc.type||nc.effectiveType||'unknown')+' offline copy='+(ac?ac.status:'no'));
+// Which video formats would WebRTC accept here? This only asks the browser. Nothing is connected or sent to the TV's player.
+function rtcFormats(sdp){var out=[],m,re=/a=rtpmap:(\\d+) ([\\w-]+)\\/90000/g,v=sdp.indexOf('m=video');if(v<0)return null;sdp=sdp.slice(v);
+ while(m=re.exec(sdp)){if(/^(rtx|red|ulpfec|flexfec.*)$/i.test(m[2]))continue;var p=new RegExp('a=fmtp:'+m[1]+' .*profile-level-id=([0-9a-fA-F]+)').exec(sdp),n=m[2]+(p?' '+p[1]:'');if(out.indexOf(n)<0)out.push(n)}
+ return out}
+function rtcCheck(){var R=window.RTCPeerConnection||window.webkitRTCPeerConnection,pc,step=0,over=false;
+ function done(x){if(over)return;over=true;rtcList=x;note('WebRTC video formats: '+x);try{pc.close()}catch(e){}}
+ if(!R)return done('no WebRTC');
+ // Old browsers take the request in one of two shapes, so try both.
+ var ask=[{offerToReceiveVideo:1,offerToReceiveAudio:1},{mandatory:{OfferToReceiveVideo:true,OfferToReceiveAudio:true}}];
+ function got(d){var f=rtcFormats(d.sdp);if(f&&f.length)done(f.join(', '));else bad('no video in the answer')}
+ function bad(e){if(++step<ask.length)go();else done('unknown ('+(e&&(e.message||e.name)||e)+')')}
+ function go(){try{pc.createOffer(got,bad,ask[step])}catch(e){bad(e)}}
+ try{pc=new R({iceServers:[]})}catch(e){return done('could not start ('+e.name+')')}
+ setTimeout(function(){done('no answer')},8000);go()}
+setTimeout(rtcCheck,3000);
+note('rtc='+!!(window.RTCPeerConnection||window.webkitRTCPeerConnection)+' webgl='+!!window.WebGLRenderingContext+' wasm='+!!window.WebAssembly+' mse='+!!window.MediaSource+' fetch='+!!window.fetch+' stream='+!!window.ReadableStream+' screen='+screen.width+'x'+screen.height);
+hi(function(o){begin(o)});
+setTimeout(check,3000);
+</script></body></html>
+"""

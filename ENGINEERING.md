@@ -1,0 +1,122 @@
+# How TellyBeam works inside
+
+Notes for people who read or change the code. TellyBeam was called CastMirror up to version 2.8.
+
+Mirrors a Mac's screen and sound to a DLNA TV or, experimentally, to a
+Miracast receiver that accepts connections over the normal network.
+
+Build with `./build.sh` (Xcode Command Line Tools only), then open `TellyBeam.app`.
+On first use macOS asks for **Local Network**. Each time you cast, macOS's own picker asks what to share, unless
+the app has Screen Recording permission. A build signed ad hoc loses that permission each time it is rebuilt.
+
+## Status
+Web page mode was used on a Sony Android TV and an Android TV box. DLNA and Miracast are checked only against the simulated receivers in `tests/`.
+**Be careful with DLNA on Sony TVs**: one restarted repeatedly after being told to play. Web page mode is the safe choice.
+
+## What to expect
+- **DLNA**: 1080p30 with sound. TVs buffer DLNA video, so expect a delay of several seconds. Good for
+  video, slides and photos; not for using the TV as a live monitor or for games.
+- **Miracast over network**: low delay by design, but only for receivers listening on TCP 7250. Microsoft
+  lists only its 4K adapter as working over Wi-Fi. Older adapters, and Sony's own "Screen mirroring",
+  need Wi-Fi Direct, which macOS does not offer to apps. PINs and encryption are not supported.
+- The stream is not encrypted. Its address is random, but someone able to watch your network's traffic
+  could view it, so use a network you trust.
+- Copy-protected video (Netflix, Apple TV and similar) shows as black.
+
+## Command line
+    TellyBeam.app/Contents/MacOS/TellyBeam --discover
+    TellyBeam.app/Contents/MacOS/TellyBeam --dlna 192.168.0.10 [--test-pattern] [--no-audio] [--seconds 30]
+    TellyBeam.app/Contents/MacOS/TellyBeam --miracast 192.168.0.11 [--test-pattern]
+
+`tests/run.sh` checks both paths against fake receivers (needs ffmpeg and python3).
+
+## Web page mode
+Click **Start**, then open the address shown in the TV's browser. It works in any browser on
+the same network. Press OK for sound and full screen, then an arrow for the menu (arrows, OK, Back), or 0 for a quick mode (least delay, about 15 pictures a second, with sound) for slow browsers.
+The page is not encrypted; the 4-digit code changes each time and wrong guesses are limited. Turn off
+**Require a code to watch** for a shorter address without a code; anyone on the network can then watch.
+From the command line: `--browser [--no-code] [--test-pattern]`.
+
+## Second screen (experimental)
+Choose **Second screen** to add a 1920x1080 screen called "TellyBeam TV" to the right of your Mac's
+and cast that instead of mirroring. This needs Screen Recording permission, which must be granted again after each rebuild
+(`tccutil reset ScreenCapture local.tellybeam` clears the old entry). The screen disappears when casting
+stops. It relies on an undocumented macOS feature, so a system update could break it.
+
+## Quality, sound and the TV page
+
+- **Adaptive quality** (`Sources/Quality.swift`): each viewer reports its download speed, stalls and dropped pictures every 10 s.
+  The stream moves between 1080p at 10 Mbps and 540p at 0.9 Mbps. On a slow link a mostly still screen keeps 1080p and drops to
+  15 pictures a second, while moving video drops to 720p. One stream serves every viewer, so the slowest one decides.
+- **Tips**: the TV page shows one suggestion when something holds quality back, such as weak Wi-Fi.
+- **Offline page**: an open page keeps its menu, says what to check and reconnects by itself. Without a code, old browsers that
+  support AppCache may also open it while the Mac is off.
+- **Mac sound**: "Mute this Mac while the TV is playing" mutes the current output and restores it afterwards (`Sources/MacSound.swift`).
+- **Sound timing**: in the TV menu, in steps of 0.05 s, remembered on that TV.
+- Test flags: `--port N` (keeps an open TV page out of the test), `--busy`, `--still`.
+- **Quick mode**: lighter pictures (up to 30 a second) while the screen moves, then one sharp 1080p picture when it stops. It is the
+  default for the second screen. Smooth video stays the default for a copied screen. A choice in the TV menu is remembered.
+
+## Version 2
+- Quick mode compares each new picture with the last one in 64 x 64 squares (`Sources/Tiles.swift`) and pushes only what changed over
+  one WebSocket. At most a few messages are on their way at once, so nothing old waits in the network. Large changes go out light and
+  are sharpened afterwards. Browsers without WebSocket get whole pictures (`?whole` forces this).
+- If a TV refuses Web Audio, sound goes through its video player instead (`?aac` forces this).
+- Test flags: `--pointer` (mouse-like movement), `--break-encoder` (recovery), `--snapshot FOLDER` (pictures of the window).
+- `tests/page.py` runs on every build. `tests/check_tiles.swift` is compiled together with `Sources/Tiles.swift`.
+
+## TV menu (2.1)
+Button names never change; the state (On, Off, Quick, Smooth) is written below, and the help line says what OK does.
+Glass-style menu with a Customize screen: color, text size, position, background, clock, animations, sound timing and Developer info.
+Choices are kept on the TV. Developer info shows mode, delay, updates, speed, sound, and the work done by the TV and the Mac;
+the same TV-work figures go to `~/Library/Logs/TellyBeam.log` every 10 s in quick mode.
+
+Sizes follow the visible page (2.1.3): 1rem is 1/19.2 of the width or 1/10.8 of the height, whichever is smaller, so the menu takes the
+same share of the screen on 640 to 3840 wide pages at any scaling. `fit()` shrinks whatever still does not fit. The log notes `page W x H`.
+
+## Auto mode (2.2)
+The default on every TV. `Sources/MouseWatch.swift` looks 30 times a second at the mouse on the cast screen. Moving, scrolling, clicking or
+typing there switches to quick at once; after 3 s without use, and only while something is playing, the TV gets smooth video with its sound
+matched. Coming back too soon doubles the wait (up to 10 s). The quick connection stays open but paused, so going quick needs no new
+connection. Each mode stays on screen until the other has a picture. In quick mode one late picture (over 0.12 s) is enough to send lighter ones.
+Tests: `tests/check_mouse.swift`, and `--mouse-demo` (5 s of use, 11 s of rest).
+
+## Remote controls (2.2)
+The TV page judges each press: arrow keys, arrow buttons that nudge a pointer along one axis (Sony), or a free pointer (diagonal movement, touch).
+It switches as soon as the TV's own mode changes, remembers the last kind, and ignores the double when a TV sends both a key and a pointer
+move for one press. **Customize > Remote control** overrides it. The log notes `remote: keys`, `push` or `free`.
+
+## Notifications (2.3)
+Banners in the TV page (`banner()`): one at a time, away from the menu, never over it. Mode changes (at most one every 8 s), connected, interrupted,
+connected again, slow connection with advice, picture running late, video waiting, picture size, app updated. **Customize > Notifications**: All, Important
+(problems and advice only) or Off. The prompt for the first OK always shows.
+
+## One sound through both modes (2.4)
+In Auto the sound is never handed over. One player keeps it for quick and smooth, and the smooth video stays muted. Only the delay changes: before smooth
+video is shown, sound and quick pictures fall back at up to 15% slower speed and the same pitch (`Reel`, or the player's own speed on TVs without Web Audio)
+until they are level with it (`onTop`, `swap`). Going quick, the picture is live at once and the sound catches up the same way. Everything is counted in
+film time: `X-Film` on `/pcm` and `/aac`, `X-Base` on `/seg`. The TV reports `joined after …s, apart … ms`.
+Everyday notifications are a small pill; only problems and advice get a full banner. "Smooth video" always shows.
+Pictures carry their film time too, and on the way to smooth video each one waits for its own sound.
+
+## Viewing angle (2.8)
+The panel type, angle and strength settings are gone: they were guesses, and made mild cases worse. Instead the person matches five gray boxes to fine lines on the TV from their own seat (TV menu, Customize, Viewing angle, or the Mac window). Half black and half white lines give a known amount of light from every direction, so the matches measure what the panel does to grays from that seat. `ViewingAngle.curve` runs smoothly through them and is applied to red, green and blue alike. The last step compares with and without.
+It cannot bring back contrast the panel loses, and it changes the picture for everyone watching. "Half" is for shared rooms.
+`tests/check_angle.swift` simulates panels and a person matching them.
+
+## Saved page (2.8)
+TVs keep the page for a year and ask for the current version when the Mac answers. When it does not, the page asks nearby addresses for `/who` (name and id only, answered only to pages on a home network). The Mac used before is opened by itself at its new address; others are listed.
+Installing needs a browser that offers it. Most refuse on plain http addresses and only make a shortcut.
+
+## Pointer and sharp text in quick mode (2.6)
+- `Sources/Pointer.swift`: the TV draws the mouse pointer itself, from its place (up to 125 times a second) and its shape. It is left out of the captured picture only
+  while every connected TV can do this (`sharePointer`); otherwise it stays in the picture. Over a still screen this cut the pictures a TV has to unpack from 53 to 7 a second.
+- When much changes at once, squares with text (`Tiles.edges`) that are not part of something moving go out in full sharpness, in the same message as the light rest.
+  Compare with `--test-pattern --words` and `--no-text-first`.
+- The encoder's low-latency rate control was measured and left out: 6.4 instead of 6.5 ms for a typical picture, and it ignores the short keyframe distance TVs need.
+- A TV that fell back to a gentler way of playing video tries the faster one again after a day, and one refused piece during a switch no longer counts.
+- Tests: `tests/check_pointer.swift`, `--mouse-demo`, `--cursor-both`.
+
+## Viewing angle fixes (2.7)
+The captured picture is lent to the graphics chip for reading only, and copied first if macOS refuses even that; the log says "Viewing angle on this Mac works" or why it failed.
+Light, Medium and Strong are further apart, and the TV shows a short notice after every change. If WebGL does not start on a TV, its report now includes the reason.

@@ -1,0 +1,103 @@
+<div align="center">
+
+<img src="docs/img/icon.png" width="112" alt="TellyBeam app icon">
+
+# TellyBeam
+
+**Cast your Mac's screen and sound to a TV, through the TV's own web browser.**<br>
+No Apple TV, no cable, no dongle, and nothing to install on the TV.
+
+[![Latest release](https://img.shields.io/github/v/release/tahmidxp96/tellybeam?style=flat-square&color=1f5fe0&label=release)](https://github.com/tahmidxp96/tellybeam/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/tahmidxp96/tellybeam/TellyBeam.zip?style=flat-square&color=1f5fe0&label=downloads)](https://github.com/tahmidxp96/tellybeam/releases)
+![macOS 14 or later](https://img.shields.io/badge/macOS-14%2B-0c1230?style=flat-square&logo=apple)
+![Apple silicon and Intel](https://img.shields.io/badge/Mac-Apple%20silicon%20%2B%20Intel-0c1230?style=flat-square)
+![Written in Swift](https://img.shields.io/badge/Swift-native-ff7a59?style=flat-square&logo=swift&logoColor=white)
+
+[**Download for Mac**](https://github.com/tahmidxp96/tellybeam/releases/latest/download/TellyBeam.zip) · [Website](https://tahmidxp96.github.io/tellybeam/) · [All the ways to cast a Mac to a TV](https://tahmidxp96.github.io/tellybeam/cast-mac-to-tv-without-apple-tv.html) · [Report a problem](https://github.com/tahmidxp96/tellybeam/issues)
+
+<img src="docs/img/social.png" alt="A TV showing a Mac desktop with TellyBeam's remote-control menu on top">
+
+</div>
+
+## Start in a minute
+
+1. Open TellyBeam on the Mac and click **Start Casting**.
+2. On the TV, open the web browser and go to the address TellyBeam shows.
+3. Press **OK** on the remote for sound and full screen.
+
+The Mac and the TV must be on the same network.
+
+<div align="center">
+<img src="docs/img/start.png" width="32%" alt="Start window with Copy and Second Screen">
+<img src="docs/img/waiting.png" width="32%" alt="Window showing the address to open on the TV">
+<img src="docs/img/live.png" width="32%" alt="Window while casting, with Auto, Quick and Smooth">
+</div>
+
+## What it does
+
+| | |
+|---|---|
+| **Mirror or extend** | Show a copy of your screen, or use the TV as a wireless second screen and drag windows onto it. |
+| **Sound on the TV** | The Mac's sound plays on the TV, and the Mac can mute itself meanwhile. |
+| **Auto mode** | Quick while you use the mouse or type, then smooth video with matched sound when you sit back. |
+| **Sharp text** | In quick mode only the parts of the screen that changed are sent, text first. |
+| **Adapts to your Wi-Fi** | Steps between 1080p and 540p as the connection changes, and suggests what would help. |
+| **Works with the remote** | A menu made for arrows and OK. It also handles remotes that move a mouse pointer. |
+| **Viewing angle match** | For panels that look washed out from the side: match five gray boxes from your seat, and the picture is corrected for it. |
+| **Full Mac menus** | Start, stop and change the picture mode from the top menu, the menu bar icon or the keyboard. |
+| **Finds your Mac again** | If the Mac's address changes, a saved TV page looks for it on your network. |
+
+## Install
+
+**Download:** get [TellyBeam.zip](https://github.com/tahmidxp96/tellybeam/releases/latest/download/TellyBeam.zip), open it, and move TellyBeam to Applications.
+
+The first time, macOS says it can't check the app. TellyBeam is not notarized, because that needs a paid Apple developer membership. If you trust it:
+
+1. Try to open TellyBeam once, then close the message.
+2. Go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**.
+
+**Or use Terminal**, for the first install and for updates:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/tahmidxp96/tellybeam/main/install.sh | sh
+```
+
+[The script](install.sh) checks the download's checksum and TellyBeam's own signature. macOS doesn't show its "can't check the app" message for files downloaded this way, so read the script first if you want to know what it does.
+
+When you first cast, macOS asks for **Screen Recording** permission. Allow it, then reopen TellyBeam.
+
+## How it works
+
+```mermaid
+flowchart LR
+  A[Mac screen and sound] --> B{Auto mode}
+  B -->|You are using the mouse| C[Quick<br>changed squares over WebSocket]
+  B -->|You are watching| D[Smooth<br>H.264 and AAC video]
+  C --> E[Page in the TV's browser]
+  D --> E
+  E -->|speed and stalls| B
+```
+
+The Mac serves one web page on your own network and the TV opens it. Nothing goes through the internet. [ENGINEERING.md](ENGINEERING.md) has the details.
+
+## Good to know
+
+- **Use it on a network you trust.** The stream is not encrypted. Turn on **Require a code to watch** to keep other people on the network out.
+- **Protected video stays black.** Netflix, Apple TV and similar services block screen capture. Use the TV's own app for those.
+- **Not for fast games.** There is always some delay.
+- **The second screen uses an undocumented part of macOS,** so a macOS update could break it.
+- **Tested on few TVs so far:** a Sony Android TV and an Android TV box. If yours works, or doesn't, please [say so in an issue](https://github.com/tahmidxp96/tellybeam/issues).
+- If your TV supports AirPlay, try that first. It is built into the Mac.
+
+## Build it yourself
+
+You need only Apple's Command Line Tools (`xcode-select --install`).
+
+```sh
+git clone https://github.com/tahmidxp96/tellybeam.git
+cd tellybeam
+./build.sh
+open TellyBeam.app
+```
+
+`./build.sh --release` builds for Apple silicon and Intel. `tests/run.sh` checks casting against simulated receivers and needs ffmpeg.
