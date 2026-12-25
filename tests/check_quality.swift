@@ -33,6 +33,14 @@ import Foundation
     var changes = 0; h = Health(); was = 1
     for i in 0..<360 { let k = i % 2 == 0 ? 16000.0 : 24000; h.load = 0.2; h.smooth(kbps: k, waits: 0, dropped: 0, now: t(Double(i) * 10)); if h.level != was { changes += 1 }; was = h.level }
     ok("an uneven line does not flip", changes <= 2, changes)
+    // The user's TV box: 41% lost at every size. And quick pictures that take 170 ms, large or small.
+    h = Health(); var at: [Int] = []; for i in 0..<180 { h.load = 0.1; h.smooth(kbps: 60000, waits: 0, dropped: 0.41, covered: true, now: t(Double(i) * 10)); at.append(h.level) }
+    ok("pictures lost at any size do not cost the size", at.suffix(170).allSatisfy { $0 <= 1 } && at.last == 0, at.prefix(12)); ok("and the person hears about the panel", h.limit == .panel)
+    h.smooth(kbps: 60000, waits: 0, dropped: 0.01, now: t(1800)); ok("which ends when it is closed", h.limit == .none)
+    for i in 0..<4 { h.smooth(kbps: 60000, waits: 0, dropped: 0.3, now: t(1810 + Double(i) * 10)); if i == 0 { ok("later loss is tried again", h.level == 3, h.level) } }
+    h = Health(); var p: [Int] = []; for i in 0..<20 { h.pictures(seconds: 0.17, now: t(Double(i) * 5)); p.append(h.picture) }
+    ok("waiting does not cost sharp pictures", p.suffix(17).allSatisfy { $0 == 1 }, p)
+    h = Health(); for i in 0..<6 { h.pictures(seconds: [0.3, 0.2, 0.13, 0.09, 0.06][min(h.picture, 4)], now: t(Double(i) * 5)) }; ok("a slow line still gets smaller ones", h.picture == 3, h.picture)
     if CommandLine.arguments.count > 1 { replay(CommandLine.arguments[1], CommandLine.arguments[2]) }
     print(bad == 0 ? "all quality checks ok" : "\(bad) BAD"); exit(bad == 0 ? 0 : 1)
 }

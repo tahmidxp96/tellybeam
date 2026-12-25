@@ -52,6 +52,109 @@ enum Tiles {
         }
     }
 
+    /// Which way most of the marked area moved between two pictures: scrolling, or a window that is dragged. Nil when nothing moved as a whole.
+    /// Spots are chosen by what they look like, not by where they are, so the same detail is found again wherever it went.
+    static func shift(_ old: CVPixelBuffer, _ new: CVPixelBuffer, cols: Int, rows: Int, only marks: [Bool]) -> (dx: Int, dy: Int)? {
+        guard CVPixelBufferGetWidth(old) == CVPixelBufferGetWidth(new), CVPixelBufferGetHeight(old) == CVPixelBufferGetHeight(new),
+              let y0 = (0..<rows).first(where: { y in (0..<cols).contains { marks[y * cols + $0] } }),
+              let y1 = (0..<rows).last(where: { y in (0..<cols).contains { marks[y * cols + $0] } }),
+              CVPixelBufferLockBaseAddress(old, .readOnly) == 0 else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(old, .readOnly) }
+        guard CVPixelBufferLockBaseAddress(new, .readOnly) == 0 else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(new, .readOnly) }
+        let width = CVPixelBufferGetWidth(new), height = CVPixelBufferGetHeight(new)
+        func spots(_ b: CVPixelBuffer, every: Int, _ found: (UInt64, Int, Int) -> Void) {
+            guard let base = CVPixelBufferGetBaseAddressOfPlane(b, 0) else { return }
+            let step = CVPixelBufferGetBytesPerRowOfPlane(b, 0)
+            for y in stride(from: y0 * size, to: min((y1 + 1) * size, height), by: every) {
+                let l = base + y * step, row = min(y / size, rows - 1) * cols
+                for c in 0..<cols where marks[row + c] {
+                    for x in c * size..<min((c + 1) * size, width - 16) {
+                        let a = l.loadUnaligned(fromByteOffset: x, as: UInt64.self), b = l.loadUnaligned(fromByteOffset: x + 8, as: UInt64.self)
+                        let h = (a ^ (b << 31 | b >> 33)) &* 0x9E37_79B9_7F4A_7C15
+                        guard h >> 58 == 0, a != b, a != (a & 255) &* 0x0101_0101_0101_0101 else { continue }
+                        found(h, x, y)
+                    }
+                }
+            }
+        }
+        // One place for each look; a look that comes back elsewhere says nothing.
+        let bits = 15, twice = Int32.max
+        var looks = [UInt64](repeating: 0, count: 1 << bits), places = [Int32](repeating: -1, count: 1 << bits)
+        looks.withUnsafeMutableBufferPointer { looks in places.withUnsafeMutableBufferPointer { places in
+            spots(old, every: 1) { h, x, y in
+                let i = Int(h >> 40) & (1 << bits - 1)
+                if places[i] < 0 { looks[i] = h; places[i] = Int32(y * width + x) } else { places[i] = twice }
+            }
+        } }
+        var votes: [Int: Int] = [:], seen = 0
+        spots(new, every: 8) { h, x, y in
+            let i = Int(h >> 40) & (1 << bits - 1), p = Int(places[i])
+            guard p >= 0, p != Int(twice), looks[i] == h else { return }
+            seen += 1
+            votes[(y - p / width) * 8192 + (x - p % width), default: 0] += 1
+        }
+        guard let best = votes.filter({ $0.key != 0 }).max(by: { $0.value < $1.value }), best.value >= 10, best.value * 5 > seen else { return nil }
+        let dy = Int((Double(best.key) / 8192).rounded())
+        return (best.key - dy * 8192, dy)
+    }
+
+    /// The marked squares that now show exactly what was at (-dx, -dy) from them.
+    static func moved(_ old: CVPixelBuffer, _ new: CVPixelBuffer, _ dx: Int, _ dy: Int, cols: Int, rows: Int, only marks: [Bool]) -> [Bool] {
+        var out = [Bool](repeating: false, count: marks.count)
+        guard CVPixelBufferLockBaseAddress(old, .readOnly) == 0 else { return out }
+        defer { CVPixelBufferUnlockBaseAddress(old, .readOnly) }
+        guard CVPixelBufferLockBaseAddress(new, .readOnly) == 0 else { return out }
+        defer { CVPixelBufferUnlockBaseAddress(new, .readOnly) }
+        guard let oy = CVPixelBufferGetBaseAddressOfPlane(old, 0), let ny = CVPixelBufferGetBaseAddressOfPlane(new, 0),
+              let oc = CVPixelBufferGetBaseAddressOfPlane(old, 1)?.assumingMemoryBound(to: UInt8.self),
+              let nc = CVPixelBufferGetBaseAddressOfPlane(new, 1)?.assumingMemoryBound(to: UInt8.self) else { return out }
+        let width = CVPixelBufferGetWidth(new), height = CVPixelBufferGetHeight(new)
+        let so = CVPixelBufferGetBytesPerRowOfPlane(old, 0), sn = CVPixelBufferGetBytesPerRowOfPlane(new, 0)
+        let co = CVPixelBufferGetBytesPerRowOfPlane(old, 1), cn = CVPixelBufferGetBytesPerRowOfPlane(new, 1)
+        for i in marks.indices where marks[i] {
+            let x = i % cols * size, y = i / cols * size, w = min(size, width - x), h = min(size, height - y)
+            guard w > 0, h > 0, x - dx >= 0, y - dy >= 0, x - dx + w <= width, y - dy + h <= height else { continue }
+            guard (0..<h).allSatisfy({ memcmp(ny + (y + $0) * sn + x, oy + (y + $0 - dy) * so + x - dx, w) == 0 }) else { continue }
+            // Color has half the detail, so after an odd step it can only be about the same.
+            var apart = 0
+            for r in 0..<h / 2 {
+                let a = nc + (y / 2 + r) * cn + x, b = oc + min((y - dy) / 2 + r, height / 2 - 1) * co + (x - dx) / 2 * 2
+                for k in 0..<w / 2 * 2 { apart += abs(Int(a[k]) - Int(b[k])) }
+            }
+            out[i] = apart <= w * h / 2 * 2
+        }
+        return out
+    }
+
+    /// The marked squares as rectangles that hold nothing else, the largest first, in an order in which none covers what a later one still needs.
+    static func exact(_ marks: [Bool], cols: Int, rows: Int, most: Int, dx: Int, dy: Int) -> [Rect] {
+        var out: [Rect] = []
+        for y in 0..<rows {
+            var x = 0
+            while x < cols {
+                guard marks[y * cols + x] else { x += 1; continue }
+                let from = x
+                while x < cols, marks[y * cols + x] { x += 1 }
+                if let i = out.firstIndex(where: { $0.x == from && $0.w == x - from && $0.y + $0.h == y }) { out[i].h += 1 }
+                else { out.append(Rect(x: from, y: y, w: x - from, h: 1)) }
+            }
+        }
+        out = Array(out.sorted { $0.area > $1.area }.prefix(most))
+        // The TV copies one after the other within the same picture.
+        var left = out, order: [Rect] = []
+        while !left.isEmpty {
+            /// Whether copying a would spoil what b still has to read.
+            func spoils(_ a: Rect, _ b: Rect) -> Bool {
+                let bx = b.x * size - dx, by = b.y * size - dy
+                return a.x * size < bx + b.w * size && bx < (a.x + a.w) * size && a.y * size < by + b.h * size && by < (a.y + a.h) * size
+            }
+            guard let i = left.indices.first(where: { i in left.indices.allSatisfy { $0 == i || !spoils(left[i], left[$0]) } }) else { break }     // what is left goes as pictures
+            order.append(left.remove(at: i))
+        }
+        return order
+    }
+
     /// Covers the marked squares with a few rectangles, wasting as little as possible.
     static func cover(_ marks: [Bool], cols: Int, rows: Int, most: Int = 6) -> [Rect] {
         var out: [Rect] = []
@@ -88,13 +191,17 @@ enum Tiles {
 final class QuickLink {
     let id: ObjectIdentifier, ip: String, send: (Data) -> Void
     var dirty: [Bool], soft: [Bool]     // soft: last sent in light quality, to be sharpened later
-    var flying: [(id: UInt32, bytes: Int, at: Double, whole: Bool)] = []
+    var flying: [(id: UInt32, bytes: Int, at: Double, whole: Bool, made: Double)] = []
     var next: UInt32 = 1, busy = false, changeAt = 0.0, lastSend = 0.0, video = 0.0
     var movedAt: [Double], polishAt = 0.0        // when each square last changed
     var runs: [Int]             // how often in a row a square changed quickly: video and scrolling, not typing
     var trip = 0.0, large = (total: 0.0, count: 0), rate = 1_000_000.0       // seconds, and bytes per second
     var pointer = false, point: PointerFeed.Send = { _, _ in }      // the page draws the mouse pointer itself
     var auto = false, paused = false             // auto mode: paused while the TV shows smooth video
+    // What the TV has on its screen, apart from the dirty squares, so that it can move parts of that itself.
+    var moves = false, base: CVPixelBuffer?, moveRest = 0.0, moveFails = 0, movedSquares = 0
+    // Where the time goes, in seconds: a tiny question and its answer, making the picture here, unpacking and drawing it there.
+    var asked = 0.0, askedLast = 0.0, wait = 0.0, make = 0.0, show = 0.0
     var drop = 0, dropAt = 0.0, fast = 0         // extra steps down in picture size, decided after every large change
     init(_ id: ObjectIdentifier, _ ip: String, squares: Int, send: @escaping (Data) -> Void) {
         self.id = id; self.ip = ip; self.send = send

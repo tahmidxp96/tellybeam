@@ -213,3 +213,13 @@ Picture sizes are numbered across all films, and a player that comes from anothe
 ## Asking before an update (2.19)
 Before it closes, TellyBeam asks "Quit TellyBeam and update?", unless the person just agreed to that in the message about the new version. **Later** keeps the download: it asks once more after the cast, and installs it at quit.
 The new version closes the copy it replaced by itself (`OldSelf`: the same place on disk, or the process named by `--replaces`). Before, it asked the person which copy to keep, because the old one was still closing or still listed by macOS.
+
+## Balance (2.20)
+Measured on the author's TV box: quick pictures took about 170 ms at 960 as well as at 640 wide, with 9 ms of unpacking and 0.2 ms of drawing on the box. In smooth video it lost 41% of the pictures at 1080p, 720p and 540p alike. Lowering the picture had cost sharpness and won nothing.
+- **Lowering has to help.** `Health` remembers why it went down and compares afterwards: the second smooth report, or the next 15 large quick pictures. No gain means back up, and that reason counts for nothing for 30 or 10 minutes, unless it gets clearly worse.
+- **Where the time goes.** A viewer answers each picture with the time it took there, and answers a tiny question four times a second. Developer info shows it as Balance: Mac, waiting, sending, TV.
+- **Moving instead of sending.** `Tiles.shift` picks spots by their content in both pictures and lets them vote on one step; `Tiles.moved` then compares every square exactly. Up to 6 rectangles go out as copies ahead of the pictures, ordered so that none covers what a later one reads. Only screens shown dot for dot match exactly; a scaled Retina screen mostly does not, and is sent as before. Films are looked at less and less often.
+- **Sharpening on the TV.** `soften` uses the drawing code of the viewing angle, for video smaller than the screen, on TVs that draw it in 8 ms and lose under 5% of their pictures. It is limited to the brightness of the spots around, so there are no halos. Against the original: +1.2 dB for a page at 720p, +1.0 dB at 540p, no change for a photo. A TV that then loses pictures goes without for a day.
+- **A hot Mac** (`thermalState` serious) keeps smooth video at 720p until it has cooled.
+- **Tried and left out:** extra messages to keep the Wi-Fi awake. One series of pings looked four times faster; alternating rounds showed no difference (29 and 30 ms).
+Checks: `node tests/all.js` runs what the changed files can affect, a few at a time, and prints only failures; `node tests/all.js all` runs everything before a release.

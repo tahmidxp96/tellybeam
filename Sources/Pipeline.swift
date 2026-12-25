@@ -12,7 +12,7 @@ struct StreamSettings {
     var delay = 0.5             // seconds between capture and presentation timestamps
     var keyframeSeconds = 1.0
     var displayID: CGDirectDisplayID = CGMainDisplayID()
-    var testPattern = false, busy = false, still = false, pointer = false, breakEncoder = false, mouseDemo = false, cursorBoth = false, words = false     // still: the pattern changes only twice a second
+    var testPattern = false, busy = false, still = false, pointer = false, breakEncoder = false, mouseDemo = false, cursorBoth = false, words = false, scroll = false     // still: the pattern changes only twice a second
     var angle = ViewingAngle()
     var extended = false        // displayID is our own extra screen
     var pageCode = true         // web page: ask for the 4-digit code
@@ -417,6 +417,26 @@ final class Pipeline: NSObject, SCStreamOutput, SCStreamDelegate {
 
     // MARK: test pattern (used by the automated checks; needs no permissions)
 
+    /// A long page of text that scrolls for 4 s and rests for 3 s, under a bar that stays.
+    private var long: [UInt8] = []
+    private func drawScroll(_ y: UnsafeMutableRawPointer, _ stride: Int, _ n: Int) {
+        let w = 1920, h = 2700
+        if long.isEmpty {
+            long = [UInt8](repeating: 235, count: w * h)
+            long.withUnsafeMutableBytes { m in
+                let c = CGContext(data: m.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)!
+                for i in 0..<117 {
+                    let t = NSAttributedString(string: "Line \(i): the quick brown fox jumps over the lazy dog, \(i * 7919) and once more, then \(i * i * 31) times again before it sleeps under tree \(i * 977 % 1000)", attributes: [.font: CTFontCreateWithName("Helvetica" as CFString, 18, nil)])
+                    c.textPosition = CGPoint(x: 60, y: h - 30 - i * 23); CTLineDraw(CTLineCreateWithAttributedString(t), c)
+                }
+            }
+        }
+        let n = min(n, 1000), k = n % 350, turn = n / 350,       // stays put after 20 s
+            moved = min(k, 200) * 8, at = turn % 2 == 0 ? moved : 1600 - moved
+        long.withUnsafeBytes { p in for r in 0..<1080 { memcpy(y + r * stride, p.baseAddress! + (r < 70 ? r : at + r) * w, w) } }
+        for r in 0..<70 { memset(y + r * stride, 60, 300) }
+    }
+
     /// A page of text on the left that is replaced every second, and a moving film on the right.
     private var pages: [[UInt8]] = []
     private func drawWords(_ y: UnsafeMutableRawPointer, _ stride: Int, _ n: Int) {
@@ -480,6 +500,7 @@ final class Pipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                     for r in Int(p.y)..<Int(p.y) + 24 { memset(y + r * stride + Int(p.x), 16, 16) }
                 }
                 if self.s.words { self.drawWords(y, stride, n) }
+                if self.s.scroll { self.drawScroll(y, stride, n) }
                 if self.s.busy { arc4random_buf(y + high / 2 * stride, stride * high / 4) }     // hard to compress
                 memset(CVPixelBufferGetBaseAddressOfPlane(pb, 1)!, 100, CVPixelBufferGetBytesPerRowOfPlane(pb, 1) * high / 2)
                 CVPixelBufferUnlockBaseAddress(pb, [])

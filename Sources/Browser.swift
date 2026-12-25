@@ -410,7 +410,7 @@ final class BrowserSession: CastSession {
                                        "q": h?.quick == true ? "\(p.width * 9 / 16)p while moving, \(Quality.sharp(level).width * 9 / 16)p when still" : quality.text,
                                        "net": Int((h?.kbps ?? 0) / 1000),
                                        "app": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "",
-                                       "cpu": cpu(), "enc": quality.text,
+                                       "cpu": cpu(), "enc": quality.text, "bal": balance(ip),
                                        "moving": "\(p.width * 9 / 16)p at \(Int(p.quality * 100))%",
                                        "link": (links.values.first { $0.ip == ip }?.rate ?? 0) * 8 / 1e6]
             reply(v, "200 OK", "application/json", (try? JSONSerialization.data(withJSONObject: info)) ?? Data())
@@ -554,6 +554,8 @@ final class BrowserSession: CastSession {
         page(number, cut ? "" : cookie(key))
     }
 
+    private func learned(_ ip: String) { if let s = health[ip]?.takeSaid() { logLine("Balance: \(ip) \(s)") } }
+
     /// Turns the viewer's own reports into one line for the app window.
     private func watch(_ note: String, _ ip: String) {
         defer { adapt() }
@@ -571,7 +573,8 @@ final class BrowserSession: CastSession {
         if note.hasPrefix("way "), let at = after("at"), let f = filmOf[ip].flatMap({ films[$0] })?.latest {
             let behind = max(0, f.time - at)
             let d = (words.firstIndex(of: "dropped").map { words[$0 + 1] } ?? "").split(separator: "/").compactMap { Double($0) }
-            health[ip, default: Health()].smooth(kbps: after("kbps") ?? 0, waits: Int(after("waits") ?? 0), dropped: d.count == 2 && d[1] > 80 ? d[0] / d[1] : 0)
+            health[ip, default: Health()].smooth(kbps: after("kbps") ?? 0, waits: Int(after("waits") ?? 0), dropped: d.count == 2 && d[1] > 80 ? d[0] / d[1] : 0, covered: words.contains("panel"))
+            learned(ip)
             logLine(String(format: "Total delay about %.2f s", behind))
             show(String(format: "TV connected. \(a)Smooth video: %.1f s behind, plus the TV's own delay.", behind))
         } else if note.hasPrefix("pictures "), let n = after("pictures") {
@@ -603,7 +606,7 @@ final class BrowserSession: CastSession {
         for f in films.values {
             // A viewer in auto mode counts also while it shows quick pictures: else the size changes just after each switch, and that restarts the video.
             let watching = health.filter { filmOf[$0.key] == f.id && now.timeIntervalSince($0.value.seen) < 25 && (!$0.value.quick || autoOn.contains($0.key)) }
-            guard let l = watching.values.map(\.level).max(), Quality.at(l, still: still) != f.quality else { continue }
+            guard let l = watching.values.map(\.level).max().map({ max($0, hot ? Quality.hd720 : 0) }), Quality.at(l, still: still) != f.quality else { continue }
             f.quality = Quality.at(l, still: still)
             logLine("Quality now \(f.quality.text), for \(watching.keys.sorted().joined(separator: " and "))")
             pipeline.setQuality(f.id, f.quality)
@@ -611,6 +614,31 @@ final class BrowserSession: CastSession {
         for (ip, h) in health where h.quick && now.timeIntervalSince(h.seen) < 25 && h.picture != pictureSaid[ip, default: 1] {
             pictureSaid[ip] = h.picture
             logLine("Pictures now \(Quality.pictures[h.picture].width) wide, for \(ip)")
+        }
+    }
+
+    /// A hot Mac slows itself down, so it makes smaller video until it has cooled.
+    private var hot = false
+    private func feelHeat() {
+        let t = ProcessInfo.processInfo.thermalState, now = t == .serious || t == .critical
+        guard now != hot, now || t == .nominal else { return }
+        hot = now; logLine(hot ? "Balance: this Mac is hot, so smooth video stays at 720p" : "Balance: this Mac has cooled down"); adapt()
+    }
+
+    /// What decides the picture of one TV right now, in a few words for Developer info.
+    private func balance(_ ip: String) -> String {
+        let h = health[ip]
+        if h?.quick == true, let l = links.values.first(where: { $0.ip == ip }), l.trip > 0 {
+            let line = max(0, l.trip - l.make - l.show - l.wait)
+            return String(format: "%.0f ms: Mac %.0f, waiting %.0f, sending %.0f, TV %.0f%@", l.trip * 1000, l.make * 1000, l.wait * 1000, line * 1000, l.show * 1000, l.movedSquares > 0 ? ", moved by the TV \(l.movedSquares)" : "")
+        }
+        if hot { return "held back by a hot Mac" }
+        switch h?.limit ?? .none {
+        case .network: return "set by the connection"
+        case .player: return "set by this TV"
+        case .panel: return "full size, though this TV loses pictures"
+        case .stalled: return "video did not start"
+        case .none: return (h?.level ?? 1) == 0 ? "best quality" : "looking for better"
         }
     }
 
@@ -625,6 +653,7 @@ final class BrowserSession: CastSession {
         shareAngle()
         sharePointer()
         tellGuests()
+        feelHeat()
         if now - changedAt >= 5 {
             // Judge the screen over 5 s, and change our mind only after 15 s, as a new size briefly interrupts the TV.
             let calm = Double(pipeline.takeChanges()) / max(5, min(now - changedAt, 60)) < 6
@@ -809,7 +838,15 @@ final class BrowserSession: CastSession {
                         if self.mouse.quick { self.tell(l) }                // the mouse moved in the meantime
                     } else if text == "resume", let l = self.links[id] {    // the video stopped: quick pictures again until it is back
                         l.paused = true; self.wake(l)
-                    } else if let n = UInt32(text.dropFirst()) { self.landed(id, n) }
+                    } else if text == "moves", let l = self.links[id] { l.moves = true }
+                    else if text == "e", let l = self.links[id] {
+                        guard l.asked > 0 else { break }
+                        let t = min(1, ProcessInfo.processInfo.systemUptime - l.asked); l.asked = 0
+                        l.wait = l.wait == 0 ? t : l.wait * 0.9 + t * 0.1
+                    } else {        // "a", the number of the picture, and how long it took there
+                        let w = text.dropFirst().split(separator: " ")
+                        if let n = w.first.flatMap({ UInt32($0) }) { self.landed(id, n, w.count > 1 ? Double(w[1]).map { $0 / 1000 } : nil) }
+                    }
                 case 8: return v.c.cancel()
                 case 9: v.c.send(content: WebSocket.frame(m.body, opcode: 10), completion: .contentProcessed { _ in })
                 default: break
@@ -820,16 +857,20 @@ final class BrowserSession: CastSession {
     }
 
     /// The viewer has shown a message: learn from the time it took, and send what is next.
-    private func landed(_ id: ObjectIdentifier, _ n: UInt32) {
+    private func landed(_ id: ObjectIdentifier, _ n: UInt32, _ there: Double? = nil) {
         guard let l = links[id], let i = l.flying.firstIndex(where: { $0.id == n }) else { return }
         let now = ProcessInfo.processInfo.systemUptime, m = l.flying[i], t = min(now - m.at, 2)
         l.flying.removeSubrange(0...i)
         l.trip = l.trip == 0 ? t : l.trip * 0.9 + t * 0.1
         behind[l.ip] = l.trip
+        l.make = l.make * 0.9 + m.made * 0.1
+        if let there { l.show = l.show * 0.9 + max(0, min(1, there)) * 0.1 }
+        let small = health[l.ip]?.sizeMatters() ?? true     // else a smaller picture would only be uglier
+        if !small { l.drop = 0 }
         if m.bytes > 30_000 { l.rate = l.rate * 0.8 + Double(m.bytes) / max(t, 0.005) * 0.2 }
         // One late picture is enough to go lighter right away; going back up takes several quick ones.
         if m.bytes > 20_000, m.at > l.dropAt {
-            if t > 0.12 { l.dropAt = now; l.fast = 0; if l.drop < 3 { l.drop += 1 } }
+            if t > 0.12 { if small { l.dropAt = now; l.fast = 0; if l.drop < 3 { l.drop += 1 } } }
             else if t < 0.06 { l.fast += 1; if l.fast >= 10 { l.fast = 0; l.drop = max(0, l.drop - 1) } }
         }
         if m.whole {
@@ -837,7 +878,8 @@ final class BrowserSession: CastSession {
             if l.large.count >= 15 {
                 let mean = l.large.total / Double(l.large.count)
                 health[l.ip, default: Health()].pictures(seconds: mean)
-                logLine(String(format: "Quick mode: big changes take %.0f ms, all changes %.0f ms, %.1f Mbps", mean * 1000, l.trip * 1000, l.rate * 8 / 1e6))
+                logLine(String(format: "Quick mode: big changes take %.0f ms, all changes %.0f ms, %.1f Mbps. ", mean * 1000, l.trip * 1000, l.rate * 8 / 1e6) + balance(l.ip))
+                learned(l.ip); l.movedSquares = 0
                 l.large = (0, 0)
                 adapt()
             }
@@ -864,7 +906,7 @@ final class BrowserSession: CastSession {
 
     private func wake(_ l: QuickLink) {
         guard l.paused else { return }
-        l.paused = false; l.video = 0; l.flying = []
+        l.paused = false; l.video = 0; l.flying = []; l.base = nil
         l.dirty = l.dirty.map { _ in true }
         pump(l)
     }
@@ -899,7 +941,15 @@ final class BrowserSession: CastSession {
         return cpuShare
     }
 
-    private func pump() { for l in links.values { pump(l) } }
+    private func pump() { for l in links.values { ask(l); pump(l) } }
+
+    /// A tiny question a few times a second while there is something to follow. Its answer tells how long the way takes without a picture.
+    private func ask(_ l: QuickLink) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard l.moves, !l.paused, now - l.changeAt < 2, now - l.askedLast > 0.25, l.asked == 0 || now - l.asked > 1 else { return }
+        l.asked = now; l.askedLast = now
+        l.send(Data([0, 0, 0, 0, 0, 0, 5]))
+    }
 
     private func pump(_ l: QuickLink) {
         let now = ProcessInfo.processInfo.systemUptime
@@ -913,7 +963,7 @@ final class BrowserSession: CastSession {
         if soundIsLate(l.ip, 1.5) { return }
         guard l.flying.count < 4, onWay < (lightFor.contains(l.ip) ? 10_000 : 24_000) || (l.flying.count < 2 && Double(onWay) < l.rate * 0.05) else { return }
         var marks = l.dirty, sharp = true, scale = 1.0, grade = 0.85, whole = false
-        let count = marks.reduce(0) { $0 + ($1 ? 1 : 0) }
+        var count = marks.reduce(0) { $0 + ($1 ? 1 : 0) }
         var calm: [Bool] = [], text: [Bool] = []
         /// The given squares, those with the most text first, up to a number.
         func first(_ room: Int, _ ok: (Int) -> Bool) -> [Bool] {
@@ -923,6 +973,15 @@ final class BrowserSession: CastSession {
         }
         if count > 0, now - l.polishAt > 0.25 {     // something keeps moving: still sharpen, bit by bit, what does not
             calm = first(16) { l.soft[$0] && !l.dirty[$0] && now - l.movedAt[$0] > 0.5 }
+        }
+        var copies: [(to: Tiles.Rect, dx: Int, dy: Int)] = []
+        if !calm.contains(true), count > 0 {
+            copies = move(l, pb, now, count)
+            if !copies.isEmpty {
+                marks = l.dirty; count = marks.reduce(0) { $0 + ($1 ? 1 : 0) }
+                if count == 0 { marks[copies[0].to.y * cols + copies[0].to.x] = true; l.dirty = marks; count = 1 }      // every message holds a picture
+            }
+            l.base = pb
         }
         if calm.contains(true) {
             l.polishAt = now; marks = calm
@@ -970,18 +1029,46 @@ final class BrowserSession: CastSession {
             self.q.async {
                 l.busy = false
                 guard self.links[l.id] === l else { return }
-                guard Int(n) == rects.count else { l.dirty = l.dirty.map { _ in true }; return }
+                guard Int(n) == rects.count else { l.dirty = l.dirty.map { _ in true }; l.base = nil; return }
                 var d = Data(); let id = l.next
                 for i in 0..<4 { d.append(UInt8(truncatingIfNeeded: id >> (8 * UInt32(i)))) }
                 d.append(match ? UInt8(min(255, 1 + l.trip * 200)) : 0)     // its likely age on arrival, in 5 ms steps
                 ; d.append(n); d += body
+                if !copies.isEmpty {        // done before the pictures are drawn
+                    d.append(UInt8(copies.count))
+                    for c in copies {
+                        let x = c.to.x * Tiles.size, y = c.to.y * Tiles.size
+                        for v in [x, y, min(c.to.w * Tiles.size, w - x), min(c.to.h * Tiles.size, h - y), x - c.dx, y - c.dy] { d.append(UInt8(truncatingIfNeeded: v)); d.append(UInt8(truncatingIfNeeded: v >> 8)) }
+                    }
+                }
                 for i in 0..<4 { d.append(UInt8(truncatingIfNeeded: film >> (8 * UInt32(i)))) }     // the TV waits for the sound of this moment
                 l.next += 1; l.lastSend = ProcessInfo.processInfo.systemUptime
-                l.flying.append((id, d.count, now, whole))
+                l.flying.append((id, d.count, now, whole, l.lastSend - now))
                 l.send(d)
                 self.pump(l)
             }
         }
+    }
+
+    /// Scrolled text or a dragged window is on the TV already, so the TV moves it itself and stays sharp. Takes those squares off the list.
+    private func move(_ l: QuickLink, _ pb: CVPixelBuffer, _ now: Double, _ count: Int) -> [(to: Tiles.Rect, dx: Int, dy: Int)] {
+        guard l.moves, count * 12 > l.dirty.count, now >= l.moveRest, let old = l.base, old !== pb else { return [] }
+        /// Films never move as a whole; then look less often.
+        func nothing() -> [(to: Tiles.Rect, dx: Int, dy: Int)] { l.moveFails = min(6, l.moveFails + 1); l.moveRest = now + 0.02 * pow(2, Double(l.moveFails)) - 0.03; return [] }
+        guard let v = Tiles.shift(old, pb, cols: cols, rows: rows, only: l.dirty) else { return nothing() }
+        let rects = Tiles.exact(Tiles.moved(old, pb, v.dx, v.dy, cols: cols, rows: rows, only: l.dirty), cols: cols, rows: rows, most: 6, dx: v.dx, dy: v.dy)
+        let area = rects.reduce(0) { $0 + $1.area }
+        guard area >= 12, area * 6 > count else { return nothing() }
+        l.moveFails = 0; l.movedSquares += area
+        let soft = l.soft
+        for r in rects { for y in r.y..<r.y + r.h { for x in r.x..<r.x + r.w {
+            // Only as sharp as what it was copied from.
+            let px = x * Tiles.size - v.dx, py = y * Tiles.size - v.dy, h = CVPixelBufferGetHeight(pb)
+            var was = false
+            for a in [px, px + Tiles.size - 1] { for b in [py, min(py + Tiles.size, h) - 1] { was = was || soft[min(b / Tiles.size, rows - 1) * cols + min(a / Tiles.size, cols - 1)] } }
+            l.soft[y * cols + x] = was; l.dirty[y * cols + x] = false
+        } } }
+        return rects.map { ($0, v.dx, v.dy) }
     }
 
     /// AAC in small MP4 pieces, about 0.1 s each.
@@ -1281,7 +1368,7 @@ function advise(o){newVersion(o);var x=o.tip,d=Date.now();
   lateN=simple&&o.late>0.3?lateN+1:0;if(lateN>1&&d-lateAt>300000){lateAt=d;banner('late','wifi','The picture is running late','About '+o.late.toFixed(1)+' s behind. The Mac is sending lighter pictures.',6000,1)}return}
  if(x===tipText&&d-tipAt<900000)return;tipText=x;tipAt=d;banner('net',o.why==='network'?'wifi':'warn',TITLE[o.why]||'For a better picture',x,9000,1)}
 // What this TV does itself, counted all the time and shown by Developer info.
-var W0={n:0,by:0,dec:0,draw:0,late:0,re:0,last:'',snd:'none yet',vid:'',size:''},mark={},tickAt=Date.now();
+var W0={n:0,by:0,moved:0,dec:0,draw:0,late:0,re:0,last:'',snd:'none yet',vid:'',size:''},mark={},tickAt=Date.now();
 setInterval(function(){var d=Date.now();W0.late+=Math.max(0,d-tickAt-100);tickAt=d},100);
 function since(name){var a=mark[name],d=Date.now(),b={t:d,n:W0.n,by:W0.by,dec:W0.dec,draw:W0.draw,late:W0.late};mark[name]=b;if(!a||d<=a.t)return null;
  var s=(d-a.t)/1000,n=b.n-a.n;return {rate:n/s,mbps:(b.by-a.by)*8/1e6/s,dec:n?(b.dec-a.dec)/n:0,draw:n?(b.draw-a.draw)/n:0,busy:Math.min(100,(b.late-a.late)/s/10)}}
@@ -1380,13 +1467,20 @@ function pointDraw(){var see=mpOn&&MP&&!off&&PW&&(top0==='c'||top0==='v'&&auto&&
 setInterval(function(){if(ptr.style.visibility==='visible'){if(!link||link.readyState!==1)mpOn=false;pointDraw()}},500);
 // Viewing angle, done here when this TV is quick enough: the picture on top (canvas or video) is drawn once more through WebGL
 // with the same correction as Sources/Angle.swift. The Mac says from which moment of the film its pictures come uncorrected.
-var AN=null,angleN=0,vg=el('vg'),gl=null,bent=-1,vgCan=0,slow=0,tries=0,againAt=0,cost=0,keepTill=0,glWhy='',glP=null,trying=false,soon=false,loopOn=false,paints=0,shownAt=-1;
+var AN=null,SOFT={soft:1,level:0,tx:0,ty:0,n:-7,raw:true,was:true,from:0},loss=0,sharpAt=0,sharpN=-1,glS=null,angleN=0,vg=el('vg'),gl=null,bent=-1,vgCan=0,slow=0,tries=0,againAt=0,cost=0,keepTill=0,glWhy='',glP=null,trying=false,soon=false,loopOn=false,paints=0,shownAt=-1;
 var angleText=null,newsT=0;
 var modeAsk=null;
-function angleIs(a){if(!a)return;if(modeAsk!==null&&a.modeN>modeAsk&&a.mode)setMode(a.mode==='auto'&&!canAuto?'quick':a.mode);modeAsk=a.modeN||0;seatShow(a.two);if(angleText!==null&&a.text!==angleText&&!SEAT)banner('angle','tv','Viewing angle',a.text,2500,1);angleText=a.text;var had=AN;angleN=a.n;AN=a.level?a:null;if(!AN){if(had)hideAngle();return}
- if(vgCan&&a.can!==vgCan)note(vgCan>0?'angle: tv ok '+cost.toFixed(1)+' ms':'angle: tv slow');paintSoon();loop()}
+function angleIs(a){if(!a)return;if(modeAsk!==null&&a.modeN>modeAsk&&a.mode)setMode(a.mode==='auto'&&!canAuto?'quick':a.mode);modeAsk=a.modeN||0;seatShow(a.two);if(angleText!==null&&a.text!==angleText&&!SEAT)banner('angle','tv','Viewing angle',a.text,2500,1);angleText=a.text;var had=AN;angleN=a.n;AN=a.level?a:had===SOFT?SOFT:null;if(!AN){if(had)hideAngle();return}
+ if(AN!==SOFT&&vgCan&&a.can!==vgCan)note(vgCan>0?'angle: tv ok '+cost.toFixed(1)+' ms':'angle: tv slow');paintSoon();loop()}
+// Smooth video that is smaller than the screen gets its edges back, as long as this TV has power to spare. Called with every report.
+// It never draws brighter or darker than the spots around, so there are no halos. A TV that loses pictures by it goes without for a day.
+function soften(lost){var on=AN===SOFT,want=!off&&!simple&&v.videoHeight>0&&v.videoHeight<Math.min(PW,1920)*9/16*0.95&&!SEAT;
+ if(on&&vgCan>0&&lost>Math.max(0.08,loss+0.05)){try{localStorage.setItem('sharpOff',Date.now())}catch(e){}sharpAt=Date.now()+86400000;note('sharpen: off, pictures lost '+(lost*100).toFixed(0)+'%');AN=null;return hideAngle()}
+ if(on&&!want){AN=null;hideAngle();note('sharpen: not needed')}
+ if(!on){loss=lost;if(want&&!AN&&lost<0.05&&Date.now()>sharpAt&&vgCan>=0){AN=SOFT;paintSoon();loop()}}}
+try{sharpAt=(+localStorage.getItem('sharpOff')||0)+86400000}catch(e){}
 function onScreen(){if(off)return null;if(auto)return top0==='v'?v:top0==='c'?cv:null;return simple?(cv.style.visibility==='visible'?cv:null):v}
-function isRaw(){if(!AN)return false;var x=onScreen(),f=x===v?seen():drawn;return f===null||f>=AN.from?AN.raw:AN.was}
+function isRaw(){if(!AN)return false;if(AN===SOFT)return onScreen()===v;var x=onScreen(),f=x===v?seen():drawn;return f===null||f>=AN.from?AN.raw:AN.was}
 function hideAngle(){if(vg.style.visibility!=='hidden')vg.style.visibility='hidden'}
 function glStart(){if(gl)return !gl.isContextLost();var o={alpha:false,depth:false,stencil:false,antialias:false,preserveDrawingBuffer:false},i;
  try{gl=vg.getContext('webgl',o)||vg.getContext('experimental-webgl',o)}catch(e){}if(!gl){glWhy=': no context';return false}
@@ -1394,25 +1488,25 @@ function glStart(){if(gl)return !gl.isContextLost();var o={alpha:false,depth:fal
  var hp=gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER,gl.HIGH_FLOAT),P=gl.createProgram();
  function add(t,x){var h=gl.createShader(t);gl.shaderSource(h,x);gl.compileShader(h);if(!gl.getShaderParameter(h,gl.COMPILE_STATUS))glWhy+=': '+gl.getShaderInfoLog(h);gl.attachShader(P,h)}
  add(gl.VERTEX_SHADER,'attribute vec2 a;varying vec2 u;void main(){u=vec2(a.x+1.,1.-a.y)*.5;gl_Position=vec4(a,0.,1.);}');
- add(gl.FRAGMENT_SHADER,'precision '+(hp&&hp.precision>0?'highp':'mediump')+' float;varying vec2 u;uniform sampler2D t;uniform vec3 p;void main(){float g=exp2(p.x*max(0.,1.+dot(p.yz,u*2.-1.)));gl_FragColor=vec4(pow(texture2D(t,u).rgb,vec3(g)),1.);}');
+ add(gl.FRAGMENT_SHADER,'precision '+(hp&&hp.precision>0?'highp':'mediump')+' float;varying vec2 u;uniform sampler2D t;uniform vec3 p,s;void main(){vec3 c=texture2D(t,u).rgb;if(s.z>0.){vec3 a=texture2D(t,u+vec2(s.x,0.)).rgb,b=texture2D(t,u-vec2(s.x,0.)).rgb,d=texture2D(t,u+vec2(0.,s.y)).rgb,e=texture2D(t,u-vec2(0.,s.y)).rgb;c=clamp(c+s.z*(c-(a+b+d+e)*.25),min(c,min(min(a,b),min(d,e))),max(c,max(max(a,b),max(d,e))));}float g=exp2(p.x*max(0.,1.+dot(p.yz,u*2.-1.)));gl_FragColor=vec4(pow(c,vec3(g)),1.);}');
  gl.linkProgram(P);if(!gl.getProgramParameter(P,gl.LINK_STATUS)){glWhy=(glWhy+': '+gl.getProgramInfoLog(P)+' error '+gl.getError()).slice(0,300);return false}gl.useProgram(P);
  gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);var at=gl.getAttribLocation(P,'a');gl.enableVertexAttribArray(at);gl.vertexAttribPointer(at,2,gl.FLOAT,false,0,0);
  var T=[gl.TEXTURE_MIN_FILTER,gl.LINEAR,gl.TEXTURE_MAG_FILTER,gl.LINEAR,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE];gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());for(i=0;i<8;i+=2)gl.texParameteri(gl.TEXTURE_2D,T[i],T[i+1]);
- gl.uniform1i(gl.getUniformLocation(P,'t'),0);glP=gl.getUniformLocation(P,'p');bent=-1;
+ gl.uniform1i(gl.getUniformLocation(P,'t'),0);glP=gl.getUniformLocation(P,'p');glS=gl.getUniformLocation(P,'s');bent=-1;sharpN=-1;
  vg.addEventListener('webglcontextlost',function(e){e.preventDefault();giveUp('lost')});return true}
 // Draws one picture. With timed, it waits until the graphics chip is done and returns the milliseconds it all took.
 function bend(){gl.uniform3f(glP,AN.level,AN.tx,AN.ty);bent=AN.n}
-function drawAngle(x,timed){var w=wall();if(bent!==AN.n)bend();gl.texImage2D(gl.TEXTURE_2D,0,gl.RGB,gl.RGB,gl.UNSIGNED_BYTE,x);gl.drawArrays(gl.TRIANGLES,0,3);
+function drawAngle(x,timed){var w=wall();if(bent!==AN.n)bend();var z=x===v&&v.videoHeight<vg.height*0.95?v.videoHeight:0;if(z!==sharpN){sharpN=z;gl.uniform3f(glS,z?1/v.videoWidth:0,z?1/z:0,z?0.9:0)}gl.texImage2D(gl.TEXTURE_2D,0,gl.RGB,gl.RGB,gl.UNSIGNED_BYTE,x);gl.drawArrays(gl.TRIANGLES,0,3);
  if(timed)gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(4));return (wall()-w)*1000}
 // The Mac needs a moment to take over, so carry on until its corrected pictures arrive.
-function giveUp(why){vgCan=-1;againAt=Date.now()+600000*Math.pow(2,Math.min(4,tries++));keepTill=Date.now()+(why==='lost'||!why.indexOf('no graphics')?0:5000);if(keepTill<=Date.now())hideAngle();note('angle: tv slow '+why)}
+function giveUp(why){vgCan=-1;againAt=Date.now()+600000*Math.pow(2,Math.min(4,tries++));keepTill=Date.now()+(why==='lost'||!why.indexOf('no graphics')?0:5000);if(keepTill<=Date.now())hideAngle();note((AN===SOFT?'sharpen: off, ':'angle: tv slow ')+why);if(AN===SOFT){AN=null;hideAngle()}}
 // Can this TV do it without falling behind? Time real pictures, out of sight.
 function tryAngle(){if(trying||vgCan||!AN)return;var x=onScreen();if(!x||(x===v&&v.readyState<2))return;trying=true;var L=[];
  try{if(!glStart()){trying=false;gl=null;return giveUp('no graphics'+glWhy)}}catch(e){trying=false;return giveUp(e.name)}
  requestAnimationFrame(function step(){var y=onScreen();if(!AN){trying=false;return}
   try{if(y)L.push(drawAngle(y,true));else{trying=false;return}}catch(e){trying=false;return giveUp(e.name)}
   if(L.length<14)return requestAnimationFrame(step);
-  trying=false;L=L.slice(4).sort(function(a,b){return a-b});cost=L[5];if(cost<=8&&L[8]<=16){vgCan=1;slow=0;note('angle: tv ok '+cost.toFixed(1)+' ms')}else giveUp(cost.toFixed(1)+' ms')})}
+  trying=false;L=L.slice(4).sort(function(a,b){return a-b});cost=L[5];if(cost<=8&&L[8]<=16){vgCan=1;slow=0;note((AN===SOFT?'sharpen: on, ':'angle: tv ok ')+cost.toFixed(1)+' ms')}else giveUp(cost.toFixed(1)+' ms')})}
 function paintSoon(){if(!AN||soon)return;soon=true;requestAnimationFrame(function(){soon=false;paint()})}
 function paint(){if(!AN)return hideAngle();if(vgCan<0&&Date.now()>againAt)vgCan=0;if(!vgCan)return tryAngle();
  var x=onScreen();if(vgCan<0&&Date.now()>keepTill||!x||!isRaw()||(x===v&&v.readyState<2))return hideAngle();
@@ -1541,21 +1635,22 @@ function tiles(run){
  var ws,q=[],n=0,t0=Date.now(),lastAt=t0,first=true,timer=0,wait=0,due=0,watch=0;
  if(!cx)try{cx=cv.getContext('2d',{alpha:false})}catch(e){}if(!cx)return plain(run);
  try{ws=new WebSocket('ws://'+location.host+base+'/ws')}catch(e){return plain(run)}
- ws.binaryType='arraybuffer';link=ws;ws.onopen=function(){ws.send('pointer');if(auto)ws.send('auto')};
+ ws.binaryType='arraybuffer';link=ws;ws.onopen=function(){ws.send('pointer');if(!/[?&]still/.test(location.search))ws.send('moves');if(auto)ws.send('auto')};
  function gone(){return run!==picRun}
  function end(){clearInterval(watch);clearTimeout(timer);ws.onclose=ws.onmessage=ws.onerror=null;try{ws.close()}catch(e){}q=[]}
  function drain(){clearTimeout(timer);if(gone())return end();
   while(q.length&&!q[0].left){var m=q[0],w=held(m);if(w>4){timer=setTimeout(drain,w);return}
-   q.shift();var w0=Date.now();var area=0;if(m.film)drawn=m.film;for(var i=0;i<m.p.length;i++){var p=m.p[i];area+=p.w*p.h;if(p.ok)cx.drawImage(p.im,p.x,p.y,p.w,p.h);URL.revokeObjectURL(p.u)}
+   q.shift();var w0=Date.now();var area=0;if(m.film)drawn=m.film;for(var i=0;i<m.v.length;i++){var t=m.v[i];area+=t[2]*t[3];W0.moved++;cx.drawImage(cv,t[4],t[5],t[2],t[3],t[0],t[1],t[2],t[3])}
+   for(i=0;i<m.p.length;i++){var p=m.p[i];area+=p.w*p.h;if(p.ok)cx.drawImage(p.im,p.x,p.y,p.w,p.h);URL.revokeObjectURL(p.u)}
    paintSoon();if(first){first=false;wsFails=0;live()}if((simple||covering)&&top0!=='c'&&(!auto||area>cv.width*cv.height*0.9))reveal()
    W0.draw+=Date.now()-w0;W0.n++;n++;if(!m.told)tell(m)}}
  flow={go:function(){due=0;for(var i=0;i<q.length;i++)q[i].due=0;drain()},drop:function(){due=0;for(var i=0;i<q.length;i++)for(var k=0;k<q[i].p.length;k++)URL.revokeObjectURL(q[i].p[k].u);q=[]}};
  // On the way to smooth video a picture waits for its own sound. Pictures start out ahead of it, and lose that lead within a second.
  function held(m){if(!glide)return m.due-Date.now();var h=ear?ear():null;if(h===null||!m.film)return 0;
   var a=m.film-h-sync/1000;if(early===null)early=Math.max(0,a);a-=early*Math.max(0,1-(wall()-glide)/1.1);return a>0.004?Math.max(5,Math.min(100,a*1000)):0}
- function tell(m){m.told=true;try{ws.send('a'+m.id)}catch(e){}}
+ function tell(m){m.told=true;try{ws.send('a'+m.id+' '+(Date.now()-m.at))}catch(e){}}
  ws.onmessage=function(e){if(gone())return end();lastAt=Date.now();W0.by+=e.data.byteLength;
-  var d=new DataView(e.data),c=d.getUint8(5),o=6,m={at:lastAt,id:d.getUint32(0,true),left:c,p:[],due:0};if(!c){var say=e.data.byteLength>6?d.getUint8(6):9;if(say===2){if(!newsT)newsT=setTimeout(function(){newsT=0;hi(function(){})},120)}else if(say===3)pointAt(d.getUint16(7,true),d.getUint16(9,true),d.getUint16(11,true));else if(say===4)pointIs(d,e.data);else if(auto&&say<2)turn(say===1);return}
+  var d=new DataView(e.data),c=d.getUint8(5),o=6,m={at:lastAt,id:d.getUint32(0,true),left:c,p:[],v:[],due:0};if(!c){var say=e.data.byteLength>6?d.getUint8(6):9;if(say===2){if(!newsT)newsT=setTimeout(function(){newsT=0;hi(function(){})},120)}else if(say===3)pointAt(d.getUint16(7,true),d.getUint16(9,true),d.getUint16(11,true));else if(say===4)pointIs(d,e.data);else if(say===5){try{ws.send('e')}catch(x){}}else if(auto&&say<2)turn(say===1);return}
   // While a film plays, its picture waits for its sound. Everything else shows at once.
   var age=d.getUint8(4);
   m.film=d.getUint32(e.data.byteLength-4,true)/1000;if(auto)due=0
@@ -1564,7 +1659,9 @@ function tiles(run){
   for(var i=0;i<c;i++)(function(){var p={x:d.getUint16(o,true),y:d.getUint16(o+2,true),w:d.getUint16(o+4,true),h:d.getUint16(o+6,true),im:new Image(),ok:false},z=d.getUint32(o+8,true);
    p.u=URL.createObjectURL(new Blob([new Uint8Array(e.data,o+12,z)],{type:'image/jpeg'}));o+=12+z;m.p.push(p);
    function done(ok){p.ok=ok;if(--m.left)return;W0.dec+=Date.now()-m.at;W0.last=c+(c>1?' areas, ':' area, ')+(e.data.byteLength/1024).toFixed(0)+' KB';if((glide||m.due>Date.now()+4)&&!m.told)tell(m);drain()}
-   p.im.onload=function(){done(true)};p.im.onerror=function(){done(false)};p.im.src=p.u})()};
+   p.im.onload=function(){done(true)};p.im.onerror=function(){done(false)};p.im.src=p.u})();
+  // Parts that only moved: where to, and from where.
+  if(o+4<e.data.byteLength)for(var j=0,k=d.getUint8(o++);j<k;j++){var t=[];for(i=0;i<6;i++,o+=2)t.push(d.getUint16(o,true));m.v.push(t)}};
  ws.onclose=function(){end();if(gone())return;
   hi(function(o,code){if(gone())return;if(!o||!o.live)return lost(o,code);
    if(first&&++wsFails>2){note('no socket, using whole pictures');return plain(run)}W0.re++;if(!auto||simple||top0==='c')trouble();setTimeout(function(){if(!gone())tiles(run)},700)})};
@@ -1650,7 +1747,7 @@ function video(){
    if(started&&v.videoHeight&&v.videoHeight!==tall0)sizeNote();
    if(started&&d-reportAt>=10000){var qy=v.getVideoPlaybackQuality?v.getVideoPlaybackQuality():{};if(qy.totalVideoFrames===undefined)qy={droppedVideoFrames:v.webkitDroppedFrameCount||0,totalVideoFrames:v.webkitDecodedFrameCount||0};
     var lost=Math.max(0,qy.droppedVideoFrames-drops),all0=Math.max(0,qy.totalVideoFrames-shown);drops=qy.droppedVideoFrames;shown=qy.totalVideoFrames;
-    note('way '+way+' lag '+(z-c).toFixed(2)+'s moved '+(c-reportC).toFixed(1)+'s dropped '+lost+'/'+all0+' waits '+waits+' reserve '+hold.toFixed(1)+' kbps '+(took>0?Math.round(got*8/took):0)+' at '+((+base0)+c).toFixed(3));reportC=c;reportAt=d;got=took=0}
+    note('way '+way+' lag '+(z-c).toFixed(2)+'s moved '+(c-reportC).toFixed(1)+'s dropped '+lost+'/'+all0+' waits '+waits+' reserve '+hold.toFixed(1)+' kbps '+(took>0?Math.round(got*8/took):0)+' at '+((+base0)+c).toFixed(3)+(LOOK.dev===1?' panel':''));reportC=c;reportAt=d;got=took=0;soften(all0>80?lost/all0:0)}
    if(c-b.start(0)>20)for(var i=0;i<bufs.length;i++)if(!bufs[i].b.updating&&!bufs[i].q.length)try{bufs[i].b.remove(0,c-8)}catch(e){}}
   if(leaving)return;if(d-endAt>7000)end('no new data');else if(d-moveAt>7000)end('picture stuck')}
  ms.addEventListener('sourceopen',function(){if(!sb&&!over&&!xhr)ask()});
@@ -1737,7 +1834,7 @@ function details(){hi(function(){});var o=last||{},x=since('dev')||{rate:0,mbps:
  el('dh').lastChild.textContent=off?'Not connected':(auto?'Auto: ':'')+(simple?'Quick mode':'Smooth video');el('dh').firstChild.textContent='last minute';
  if(simple){add('Quality',(o.moving||'')+' while moving, 1080p when still');add('Last update',W0.last+(cv.style.visibility==='visible'?'':', whole picture'));add('Connection',o.link?'about '+o.link.toFixed(0)+' Mbps':'measuring');add('Sound',soundOn?W0.snd:'off');add('TV work',work(x))}
  else{add('Quality',(o.enc||'').replace(' pictures a second, at up to ',' a second, '));add('Picture',W0.size+', H.264, way '+way);add('Reserve',W0.vid.replace(' waiting here, reserve ',' of ').replace(/ s,/,' s wanted,'));add('Connection',o.net?'about '+o.net+' Mbps':'measuring');add('Sound',soundOn?(ctx||tele?W0.snd:'in the video'):'off');add('TV work','page busy '+x.busy.toFixed(0)+'%')}
- if(AN)add('Angle',(isRaw()?'this TV':'the Mac')+(cost?', '+cost.toFixed(1)+' ms here':''));add('Mac work',(o.cpu||0)+'% of one core');add('Remote',CTL[ctl]+', pointer '+(mpOn?'drawn by this TV':'in the picture'));add('Reconnects',W0.re+', TV kept awake: '+(dozer&&!dozer.paused?'yes':simple?'no':'by the video'));add('Version',(o.app||'')+', page '+PW+' x '+PH+' at '+(window.devicePixelRatio||1)+'x');
+ if(o.bal)add('Balance',o.bal);if(!simple&&AN&&vgCan>0&&sharpN>0)add('Sharpening','by this TV, '+cost.toFixed(1)+' ms');if(AN&&AN!==SOFT)add('Angle',(isRaw()?'this TV':'the Mac')+(cost?', '+cost.toFixed(1)+' ms here':''));add('Mac work',(o.cpu||0)+'% of one core');add('Remote',CTL[ctl]+', pointer '+(mpOn?'drawn by this TV':'in the picture'));add('Reconnects',W0.re+', TV kept awake: '+(dozer&&!dozer.paused?'yes':simple?'no':'by the video'));add('Version',(o.app||'')+', page '+PW+' x '+PH+' at '+(window.devicePixelRatio||1)+'x');
  el('dt').textContent=L.join('\\n');fitDev();graphs()}
 // One size unit for every TV. Browsers report anything from 640 to 3840 across for the same picture, so text and spacing follow
 // the visible page, never fixed pixels. Whatever still does not fit (other fonts, large text settings) is then made smaller.

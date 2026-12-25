@@ -63,6 +63,8 @@ TellyBeam keeps checking how well the TV keeps up, and moves between these steps
 - **It always aims for the top.** As soon as your network has room, usually within half a minute, it goes straight back to the best picture, without restarting the video.
 - **Only a real reason lowers it.** A sound gap or a busy moment on a fast network doesn't cost you the 1080p picture.
 - **With more than one TV,** each gets its own resolution and bit rate, for up to four TVs at a time in Smooth. Any more share one.
+- **TellyBeam finds the real bottleneck.** It lowers the picture only while that helps. If a smaller picture is no faster or smoother, the size goes back up.
+- **The TV does the work it is good at.** It moves scrolled text and dragged windows itself, so they stay sharp. A TV with power to spare also sharpens video that is smaller than its screen.
 
 ## Privacy and security
 

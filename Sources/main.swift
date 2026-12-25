@@ -945,7 +945,7 @@ func commandLine(_ args: [String]) async -> Int32 {
         s.breakEncoder = args.contains("--break-encoder")
         s.pointer = args.contains("--pointer")
         s.mouseDemo = args.contains("--mouse-demo")
-        s.words = args.contains("--words")
+        s.words = args.contains("--words"); s.scroll = args.contains("--scroll")
         s.cursorBoth = args.contains("--cursor-both")
         s.port = UInt16(value("--port") ?? "") ?? 0     // for tests, away from a TV page that is still open
         if let a = value("--angle").flatMap(Double.init) { s.angle = ViewingAngle(on: true, tuned: true, level: a) }     // for tests: 0.6
