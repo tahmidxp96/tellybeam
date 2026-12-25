@@ -44,7 +44,7 @@ The Mac and the TV must be on the same network.
 | **Adjusts to your Wi-Fi** | Picture and sound quality change by themselves as the network does. [More](#quality-that-adjusts-itself) |
 | **Only the TVs you allow** | A new TV needs the code or your click on the Mac. You see who is connected and can cut anyone off. [More](#privacy-and-security) |
 | **Works with the remote** | A menu made for arrows and OK. It also handles remotes that move a mouse pointer. |
-| **Viewing angle match** | For panels that look washed out from the side: match five gray boxes from your seat, and the picture is corrected for it. |
+| **Viewing angle** (experimental) | For panels that look washed out from the side: say where you sit, then choose between pictures 1 and 2 on the TV from the Mac. |
 | **Full Mac menus** | Start, stop and change the picture mode from the top menu, the menu bar icon or the keyboard. |
 | **Finds your Mac again** | If the Mac's address changes, a saved TV page looks for it on your network. |
 

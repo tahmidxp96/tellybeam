@@ -99,10 +99,11 @@ film time: `X-Film` on `/pcm` and `/aac`, `X-Base` on `/seg`. The TV reports `jo
 Everyday notifications are a small pill; only problems and advice get a full banner. "Smooth video" always shows.
 Pictures carry their film time too, and on the way to smooth video each one waits for its own sound.
 
-## Viewing angle (2.8)
-The panel type, angle and strength settings are gone: they were guesses, and made mild cases worse. Instead the person matches five gray boxes to fine lines on the TV from their own seat (TV menu, Customize, Viewing angle, or the Mac window). Half black and half white lines give a known amount of light from every direction, so the matches measure what the panel does to grays from that seat. `ViewingAngle.curve` runs smoothly through them and is applied to red, green and blue alike. The last step compares with and without.
-It cannot bring back contrast the panel loses, and it changes the picture for everyone watching. "Half" is for shared rooms.
-`tests/check_angle.swift` simulates panels and a person matching them.
+## Viewing angle (2.14, experimental)
+All choices are made on the Mac, because steering a match with a TV remote did not work well. Matching five gray boxes (2.8) is gone. `AngleMatch` shows picture 1 and 2 on the TV and drops a third of the range with each choice; the last pair is always the original against the result, so a TV that needs nothing keeps its picture. `ViewingAngle.level` is the power (2^level) that red, green and blue are raised to.
+Left, right, low and high set the tilt: the edge farther from the seat is seen at a steeper angle and gets more of the correction. The two pictures include that tilt for the spot where they stand.
+The TV page only draws the pictures; Back on the remote ends the comparison, and it ends by itself after 5 minutes. It cannot bring back contrast the panel loses, and it changes the picture for everyone watching.
+`tests/check_angle.swift` simulates panels and a person choosing.
 
 ## Saved page (2.8)
 TVs keep the page for a year and ask for the current version when the Mac answers. When it does not, the page asks nearby addresses for `/who` (name and id only, answered only to pages on a home network). The Mac used before is opened by itself at its new address; others are listed.
@@ -145,3 +146,9 @@ The code was switched on once for everybody at the first start of 2.12.
 - Exit (menu, and the screen shown when no Mac casts) stops everything and leaves a plain page that catches no keys. Back leaves full screen and opens the menu on Exit; a second Back closes the menu.
 - Steps on the way in use `location.replace`, so the browser's own Back never lands on the approval page, which would send it in again.
 - Outside full screen the pointer shows whenever it moves. Checks: `node tests/old_page.js OLDAPP NEWAPP`.
+
+## TV menu and first press (2.14)
+- Browsers allow sound and full screen only after a press. `press()` therefore shows a large notice with a moving hand until OK is pressed; after 30 s it shrinks into the corner. It holds still with Animations off or when the TV asks for less motion.
+- The menu has five buttons. Settings is a short first page with three pages behind it (`opts[].p`), Back goes up one step, and up or down closes the main menu for every kind of remote.
+- The version is in the TV menu and under Settings, Help; on the Mac it is at the bottom of the window and in the menu bar icon's menu.
+- `build.sh` stamps the website's style link with a checksum, so a browser never uses an old saved style with a new page.

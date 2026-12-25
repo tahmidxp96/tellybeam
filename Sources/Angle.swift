@@ -1,37 +1,23 @@
 import CoreVideo
 import Metal
 
-/// The correction for a TV seen from the side. Nothing here is guessed from a panel type or an angle: the person matches four
-/// patches on the TV from their own seat, which says what this screen really does to its grays from there.
+/// The correction for a TV seen from the side (experimental). Where the person sits says which edge of the screen is seen at the steeper
+/// angle; how strong the correction has to be is found by comparing two pictures on the TV, never guessed.
 struct ViewingAngle: Codable, Equatable {
-    /// The grays that were matched: 1/16, 1/8, 1/4, 1/2 and 3/4 of full light on a screen with the standard gamma of 2.2.
-    static let marks: [Double] = [72, 99, 136, 186, 224]
-    var on = false
-    var seat: [Double]?             // what the TV has to be sent for each of the marks to look right from the seat
-    var amount = 1.0                // 1: as measured, 0.5: halfway, for when others watch from the front
-    var active: Bool { on && seat != nil }
+    static let range = -0.35...1.0
+    var on = false, tuned = false       // tuned: the comparison was done
+    var level = 0.0                     // above 0 darkens the middle tones, which wash out from the side; below 0 lightens them
+    var side = 0, height = 0            // -1 left or low, 0 center or level, 1 right or high
+    var active: Bool { on && abs(level) > 0.01 }
 
-    /// Refuses anything that could not come from a real match: it has to rise all the way and stay within reach.
-    static func valid(_ s: [Double]) -> Bool {
-        guard s.count == marks.count, zip(s, marks).allSatisfy({ $0 >= $1 * 0.15 && $0 <= min(253, $1 * 1.35) }) else { return false }
-        return zip([0] + s, s + [255]).allSatisfy { $1 - $0 >= 2 }
-    }
+    /// How much stronger the correction gets towards the right and the bottom edge. The edge farther from the seat needs more.
+    var tilt: (x: Double, y: Double) { (Double(-side) * 0.3, Double(height) * 0.2) }
 
-    /// What to send for every brightness, as 33 even steps from 0 to 1. A smooth curve through the marks that never turns back.
-    var curve: [Float] {
-        let x = [0] + Self.marks.map { $0 / 255 } + [1]
-        let y = [0] + zip(Self.marks, seat ?? Self.marks).map { ($0 + ($1 - $0) * amount) / 255 } + [1]
-        let n = x.count, d = (0..<n - 1).map { (y[$0 + 1] - y[$0]) / (x[$0 + 1] - x[$0]) }
-        var m = [d[0]] + (1..<n - 1).map { 2 * d[$0 - 1] * d[$0] / (d[$0 - 1] + d[$0]) } + [d[n - 2]]
-        for i in 0..<n - 1 { m[i] = min(m[i], 3 * d[i]); m[i + 1] = min(m[i + 1], 3 * d[i]) }
-        return (0...32).map { k in
-            let v = Double(k) / 32, i = min(n - 2, x.lastIndex { $0 <= v }!), h = x[i + 1] - x[i], t = (v - x[i]) / h, u = 1 - t
-            return Float((1 + 2 * t) * u * u * y[i] + t * u * u * h * m[i] + t * t * (3 - 2 * t) * y[i + 1] - t * t * u * h * m[i + 1])
-        }
-    }
+    /// The level at a spot, with u and v from 0 to 1 starting at the top left. The TV page does the same sum.
+    func level(_ u: Double, _ v: Double) -> Double { level * max(0, 1 + tilt.x * (2 * u - 1) + tilt.y * (2 * v - 1)) }
 
     /// For the notice on the TV.
-    var text: String { !on ? "Off" : seat == nil ? "Not matched to your seat yet" : "Matched to your seat" + (amount < 1 ? ", half" : "") }
+    var text: String { active ? "Adjusted for your seat" : "Off" }
 
     static var saved: ViewingAngle {
         get { UserDefaults.standard.data(forKey: "seat").flatMap { try? JSONDecoder().decode(Self.self, from: $0) } ?? .init() }
@@ -39,7 +25,51 @@ struct ViewingAngle: Codable, Equatable {
     }
 }
 
-/// Sends every red, green and blue through the measured curve, as the panel bends each of them on its own. That brings washed-out
+extension ViewingAngle {
+    private enum Old: String, CodingKey { case on, seat, amount }
+    /// Up to 2.13 five grays were matched instead. Keeps about the same strength.
+    init(from d: Decoder) throws {
+        self.init()
+        let c = try d.container(keyedBy: CodingKeys.self), old = try d.container(keyedBy: Old.self)
+        on = try c.decodeIfPresent(Bool.self, forKey: .on) ?? false
+        if let seat = try old.decodeIfPresent([Double].self, forKey: .seat), seat.count == 5, seat.allSatisfy({ $0 > 0 && $0 < 255 }) {
+            let g = zip(seat, [72.0, 99, 136, 186, 224]).map { log2(log($0 / 255) / log($1 / 255)) }.reduce(0, +) / 5
+            level = g * (try old.decodeIfPresent(Double.self, forKey: .amount) ?? 1); tuned = true
+        } else {
+            level = try c.decodeIfPresent(Double.self, forKey: .level) ?? 0
+            tuned = try c.decodeIfPresent(Bool.self, forKey: .tuned) ?? false
+            side = max(-1, min(1, try c.decodeIfPresent(Int.self, forKey: .side) ?? 0))
+            height = max(-1, min(1, try c.decodeIfPresent(Int.self, forKey: .height) ?? 0))
+        }
+        level = max(Self.range.lowerBound, min(Self.range.upperBound, level))
+    }
+}
+
+/// Finds the level with a few choices between two pictures. Each choice drops the third of the range next to the worse one. The last
+/// comparison is always the original against the result, so a TV that needs nothing keeps its picture.
+struct AngleMatch: Equatable {
+    private(set) var lo = ViewingAngle.range.lowerBound, hi = ViewingAngle.range.upperBound, turn = 1, last = false
+    var found: Double { ((lo + hi) / 2 * 20).rounded() / 20 }
+    /// The levels of picture 1 and 2. The stronger one changes sides, as one side of the TV may always look better.
+    var pictures: [Double] {
+        if last { return [0, found] }
+        let third = (hi - lo) / 3, two = [lo + third, hi - third]
+        return turn % 2 == 0 ? two.reversed() : two
+    }
+    /// 1 or 2, or 0 when both look the same. Returns the level to use once it is settled.
+    mutating func pick(_ n: Int) -> Double? {
+        if last { return n == 2 ? found : 0 }
+        let third = (hi - lo) / 3, low = lo + third, high = hi - third
+        if n == 0 { lo = low; hi = high } else if pictures[n - 1] < (lo + hi) / 2 { hi = high } else { lo = low }
+        turn += 1
+        guard hi - lo < 0.2 else { return nil }
+        if abs(found) < 0.06 { return 0 }
+        last = true
+        return nil
+    }
+}
+
+/// Bends every red, green and blue alike, as the panel bends each of them on its own. That brings washed-out
 /// colors back too, without a made-up amount of extra color. Runs on the Mac's graphics chip, before sending.
 final class AngleFilter {
     private let queue: MTLCommandQueue, luma, chroma: MTLComputePipelineState
@@ -76,11 +106,11 @@ final class AngleFilter {
         defer { withExtendedLifetime(mine) {} }
         guard let y0 = ys, let c0 = cs, let y1 = texture(out, 0, [.shaderRead, .shaderWrite]), let c1 = texture(out, 1, [.shaderRead, .shaderWrite]) else { problem = "no texture"; return nil }
         guard let buffer = queue.makeCommandBuffer(), let e = buffer.makeComputeCommandEncoder() else { problem = "no command"; return nil }
-        let curve = a.curve
+        let p = [Float(a.level), Float(a.tilt.x), Float(a.tilt.y)]
         func run(_ f: MTLComputePipelineState, _ textures: [CVMetalTexture], _ w: Int, _ h: Int) {
             e.setComputePipelineState(f)
             for (i, t) in textures.enumerated() { e.setTexture(CVMetalTextureGetTexture(t), index: i) }
-            e.setBytes(curve, length: curve.count * MemoryLayout<Float>.stride, index: 0)
+            e.setBytes(p, length: p.count * MemoryLayout<Float>.stride, index: 0)
             e.dispatchThreads(MTLSize(width: w, height: h, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 8, depth: 1))
         }
         run(luma, [y0, c0, y1], w, h)
@@ -116,22 +146,23 @@ final class AngleFilter {
     #include <metal_stdlib>
     using namespace metal;
     constexpr sampler smooth_(coord::normalized, address::clamp_to_edge, filter::linear);
-    static float bend(float v, constant float *c) { float x = clamp(v, 0.0, 1.0) * 32; int i = min(31, int(x)); return mix(c[i], c[i + 1], x - i); }
+    // How strongly to bend at this spot: more towards the edge farther from the seat.
+    static float power(float2 uv, constant float *p) { return exp2(p[0] * max(0.0, 1 + p[1] * (2 * uv.x - 1) + p[2] * (2 * uv.y - 1))); }
     // Corrected R, G, B of one spot. Video range, BT.709.
-    static float3 seen(float y, float2 q, constant float *c) {
+    static float3 seen(float y, float2 q, float g) {
         y = (y * 255 - 16) / 219; q = (q * 255 - 128) / 224;
-        return float3(bend(y + 1.5748 * q.y, c), bend(y - 0.1873 * q.x - 0.4681 * q.y, c), bend(y + 1.8556 * q.x, c));
+        return pow(clamp(float3(y + 1.5748 * q.y, y - 0.1873 * q.x - 0.4681 * q.y, y + 1.8556 * q.x), 0.0, 1.0), g);
     }
     static float bright(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
     kernel void luma(texture2d<float> a [[texture(0)]], texture2d<float> c [[texture(1)]], texture2d<float, access::write> b [[texture(2)]],
                      constant float *p [[buffer(0)]], uint2 i [[thread_position_in_grid]]) {
         float2 uv = (float2(i) + 0.5) / float2(a.get_width(), a.get_height());
-        b.write(float4((bright(seen(a.read(i).r, c.sample(smooth_, uv).rg, p)) * 219 + 16) / 255), i);
+        b.write(float4((bright(seen(a.read(i).r, c.sample(smooth_, uv).rg, power(uv, p))) * 219 + 16) / 255), i);
     }
     kernel void chroma(texture2d<float> a [[texture(0)]], texture2d<float> c [[texture(1)]], texture2d<float, access::write> b [[texture(2)]],
                        constant float *p [[buffer(0)]], uint2 i [[thread_position_in_grid]]) {
         float2 uv = (float2(i) + 0.5) / float2(b.get_width(), b.get_height());
-        float3 r = seen(a.sample(smooth_, uv).r, c.read(i).rg, p);
+        float3 r = seen(a.sample(smooth_, uv).r, c.read(i).rg, power(uv, p));
         float y = bright(r);
         b.write(float4((float2((r.b - y) / 1.8556, (r.r - y) / 1.5748) * 224 + 128) / 255, 0, 1), i);
     }

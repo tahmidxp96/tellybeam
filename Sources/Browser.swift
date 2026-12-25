@@ -126,29 +126,25 @@ final class BrowserSession: CastSession {
     // Viewing angle: the TVs do the work when all of them can keep up, otherwise this Mac does. Each TV times its own drawing and reports it.
     var onAngleWork: ((String) -> Void)?
     private var angle = ViewingAngle(), angleCan: [String: Bool] = [:], seenAt: [String: Double] = [:]
-    private var seatAsk = 0, modeAsk = (n: 0, mode: "")
+    private var modeAsk = (n: 0, mode: "")
     private var byTV = false, wasTV = false, angleFrom = 0.0, angleTurn = 1, angleSaid = ""
 
     func setAngle(_ a: ViewingAngle) { q.async { self.angle = a; self.angleTurn += 1; self.shareAngle(changed: true) } }
 
-    /// The person matched the TV to their seat, or switched the result on or off, with the TV remote.
-    var onSeat: ((ViewingAngle) -> Void)?
-    /// Opens the matching on the TV.
-    func askSeat() { q.async { self.seatAsk += 1; for l in self.links.values { l.send(Data([0, 0, 0, 0, 0, 0, 2])) } } }
+    /// Shows two pictures side by side on the TV, to be chosen between on the Mac. nil takes them away.
+    func compare(_ m: AngleMatch?, _ a: ViewingAngle) {
+        q.async {
+            self.compareTurn += 1; self.angleTurn += 1
+            self.comparing = m.map { ["n": self.compareTurn, "two": $0.pictures, "tx": a.tilt.x, "ty": a.tilt.y, "last": $0.last] }
+            for l in self.links.values { l.send(Data([0, 0, 0, 0, 0, 0, 2])) }
+        }
+    }
+    private var comparing: [String: Any]?, compareTurn = 0
+    /// Someone pressed Back on the TV while the pictures were up.
+    var onCompareEnd: (() -> Void)?
 
     /// Changes the picture mode on every TV that is open: auto, quick or smooth. The TV remembers it, like a choice in its own menu.
     func askMode(_ m: String) { q.async { self.modeAsk = (self.modeAsk.n + 1, m); for l in self.links.values { l.send(Data([0, 0, 0, 0, 0, 0, 2])) } } }
-
-    private func seat(_ query: String, _ ip: String) {
-        var a = angle
-        for part in query.split(separator: "&") {
-            if part.hasPrefix("p=") { let v = part.dropFirst(2).split(separator: ",").compactMap { Double($0) }; guard ViewingAngle.valid(v) else { return logLine("Seat match refused: \(v)") }; a.seat = v }
-            if part.hasPrefix("on=") { a.on = part == "on=1" }
-        }
-        logLine("Seat match from \(ip): \(a.on ? "on" : "off") \((a.seat ?? []).map { String(Int($0)) }.joined(separator: " ")) for \(ViewingAngle.marks.map { String(Int($0)) }.joined(separator: " "))")
-        guard a.seat != nil else { return }
-        setAngle(a); onSeat?(a)
-    }
 
     // The TVs draw the mouse pointer themselves when all of them can; otherwise it stays in the picture.
     private lazy var pointer = PointerFeed(place: { [demo = settings.mouseDemo] in
@@ -191,9 +187,12 @@ final class BrowserSession: CastSession {
     }
 
     private func angleNews(_ ip: String) -> [String: Any] {
-        guard angle.active else { return ["n": angleTurn, "text": angle.text, "ask": seatAsk, "modeN": modeAsk.n, "mode": modeAsk.mode] }
-        return ["n": angleTurn, "text": angle.text, "ask": seatAsk, "modeN": modeAsk.n, "mode": modeAsk.mode, "curve": angle.curve.map { (Double($0) * 1e4).rounded() / 1e4 }, "raw": byTV, "was": wasTV, "from": angleFrom,
-                "can": angleCan[ip].map { $0 ? 1 : -1 } ?? 0]
+        var o: [String: Any] = ["n": angleTurn, "text": angle.text, "modeN": modeAsk.n, "mode": modeAsk.mode]
+        if let c = comparing { o["two"] = c }
+        guard angle.active else { return o }
+        o["level"] = angle.level; o["tx"] = angle.tilt.x; o["ty"] = angle.tilt.y
+        o["raw"] = byTV; o["was"] = wasTV; o["from"] = angleFrom; o["can"] = angleCan[ip].map { $0 ? 1 : -1 } ?? 0
+        return o
     }
 
     /// Tells this Mac apart from others on the network, also when its address changes.
@@ -376,12 +375,12 @@ final class BrowserSession: CastSession {
             guard let d = Self.icon(target.count > 1 && target[1] == "512" ? 512 : 192) else { return reply(v, "404 Not Found", "text/plain", "") }
             reply(v, "200 OK", "image/png", d, store: true)
         case "seat":
-            seat(target.count > 1 ? String(target[1]) : "", ip)
+            if comparing != nil { logLine("Comparison closed on the TV"); comparing = nil; onCompareEnd?() }
             reply(v, "204 No Content", "text/plain", "")
         case "hi":
             let h = health[ip], now = ProcessInfo.processInfo.systemUptime
             let p = Quality.pictures[pictureLevel]
-            let info: [String: Any] = ["v": pageVersion, "live": now - lastPicture < 3,
+            let info: [String: Any] = ["v": pageVersion, "sound": settings.audio, "live": now - lastPicture < 3,
                                        "tip": h.map { Advice.tip($0, Advice.radio()) } ?? "",
                                        "why": h.map { "\($0.limit)" } ?? "none",
                                        "mac": Self.macID, "macName": Self.macName,
@@ -1000,8 +999,8 @@ final class BrowserSession: CastSession {
 private func pairPage(_ title: String, _ text: String, _ more: String) -> Data {
     Data("""
     <!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TellyBeam</title>
-    <style>html{font-size:5.2083vw;-webkit-text-size-adjust:100%}@media(min-aspect-ratio:16/9){html{font-size:9.259vh}}@media(max-aspect-ratio:1/1){html{font-size:12.5vw}}body{margin:0;background:#0b0d14;color:#d5d7de;font:.36rem/1.45 sans-serif;text-align:center;padding:22vh 8% 0}h1{font-size:.8rem;line-height:1.2;color:#fff;margin:0 0 .2rem}p{margin:0 0 .4rem}button,input{font:inherit;color:#111;background:#fff;border:0;border-radius:.16rem;padding:.16rem .5rem;outline:none}input{width:3rem;box-sizing:border-box;padding:.16rem;text-align:center;letter-spacing:.2em}button:focus,input:focus{box-shadow:0 0 0 .07rem #0a84ff}</style></head>
-    <body><h1>\(title)</h1><p id="p">\(text)</p>\(more)</body></html>
+    <style>html{font-size:5.2083vw;-webkit-text-size-adjust:100%}@media(min-aspect-ratio:16/9){html{font-size:9.259vh}}@media(max-aspect-ratio:1/1){html{font-size:12.5vw}}body{margin:0;background:#0b0d14;color:#d5d7de;font:.36rem/1.45 sans-serif;text-align:center;padding:14vh 8% 0}h1{font-size:.8rem;line-height:1.2;color:#fff;margin:0 0 .2rem}p{margin:0 0 .4rem}button,input{font:inherit;color:#111;background:#fff;border:0;border-radius:.16rem;padding:.16rem .5rem;outline:none}input{width:3rem;box-sizing:border-box;padding:.16rem;text-align:center;letter-spacing:.2em}button:focus,input:focus{box-shadow:0 0 0 .07rem #0a84ff}svg{width:1.3rem;height:1.3rem;margin:0 0 .25rem}</style></head>
+    <body><svg viewBox="0 0 100 100"><rect width="100" height="100" rx="23" fill="#296bdb"/><rect x="14" y="23" width="72" height="45" rx="6" fill="#fff"/><rect x="18" y="27" width="64" height="37" rx="3" fill="#1a295c"/><rect x="36" y="74" width="28" height="5" rx="2.5" fill="#fff"/></svg><h1>\(title)</h1><p id="p">\(text)</p>\(more)</body></html>
     """.utf8)
 }
 private let pairWait = """
@@ -1040,29 +1039,29 @@ html,body{margin:0;height:100%;background:#000;overflow:hidden}video,img,canvas{
 #o{position:absolute;top:0;left:0;right:0;bottom:0;background:#0b0d14;color:#d5d7de;font:.34rem/1.5 sans-serif;text-align:center;padding-top:16vh}
 #o svg{width:4.4em;height:4.4em}#l svg{width:3.4em;height:3.4em}
 #o h1{font-size:1.65em;color:#fff;margin:.24rem 0 .2rem}#o p{margin:.08rem 10%}
-.s1 #r1{font-size:.917em}.s2 #r1{font-size:.857em}.s1 .row{padding:.34em .8em}.s2 .row{padding:.18em .8em}
+.s1 .row{padding:.5em .9em}.s2 .row{padding:.38em .9em}
 .mac{box-sizing:border-box;width:15em;max-width:90%;margin:.35em auto;padding:.5em .9em;border-radius:.7em;background:rgba(255,255,255,.1);color:#fff;cursor:pointer;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.mac small{color:#c3c6d0;font-size:.75em;margin-left:.7em}
 .mac.on{background:#fff;color:#111;box-shadow:0 0 0 .14em var(--a,#0a84ff)}.mac.on small{color:#444}
-/* Matching to the seat: plain black, so that nothing but the test pattern lights up. */
-#k{position:absolute;z-index:5;top:0;left:0;right:0;bottom:0;background:#000;color:#fff;text-align:center;font:.32rem/1.4 sans-serif}#k.see{background:none}#k.see #kc{display:none}
-#kp{position:absolute;left:4%;right:4%;bottom:4%}#kp h2{font-size:1.15em;margin:0 0 .2em}#kp p{margin:0 auto .6em;max-width:24em;color:#d5d7de}#k.see #kp{left:0;right:0;bottom:0;padding:.7em 4% .9em;background:rgba(16,18,24,.88)}
-#kp button{font:inherit;color:#fff;background:rgba(255,255,255,.16);border:0;border-radius:.7em;padding:.45em 1.1em;margin:0 .3em;outline:none;cursor:pointer}#kp button.on{background:#fff;color:#111}
+/* Two pictures to choose between, from the seat. The choice is made on the Mac. */
+#k{position:absolute;z-index:5;top:0;left:0;right:0;bottom:0;background:#000;color:#fff;text-align:center;font:.36rem/1.3 sans-serif}#kc{position:absolute;top:0;left:0;width:100%;height:100%}
+#k h2{position:absolute;left:0;right:0;top:4.500%;margin:0;font-size:.56rem}#kt{position:absolute;left:0;right:0;bottom:3%;margin:0;color:#d5d7de}
+.kn{position:absolute;top:79%;width:45.500%}.kn b{display:inline-block;width:1.25em;height:1.25em;line-height:1.25;border-radius:50%;background:#fff;color:#111;font-size:.62rem;vertical-align:middle}.kn span{margin-left:.5em;vertical-align:middle}#k1{left:3.500%}#k2{right:3.500%}
 #d{position:absolute;top:5%;left:4%;margin:0;padding:.83em 1.17em;border-radius:1.08em;font:.24rem/1.45 monospace;color:#fff;white-space:pre;pointer-events:none}.p1 #d{top:auto;bottom:5%}
 .dv.cu #m{text-align:right;right:3%}
 /* The menu floats like glass. Old TV browsers cannot blur what is behind, so light edges and a soft tint stand in for it. */
-.g{background:rgba(34,36,44,.8);background:linear-gradient(160deg,rgba(74,78,92,.8),rgba(30,32,40,.84) 45%,rgba(22,24,30,.88));box-shadow:inset 0 .02rem 0 rgba(255,255,255,.28),inset 0 0 0 .01rem rgba(255,255,255,.14),0 .24rem .7rem rgba(0,0,0,.55)}
-.k1 .g{background:rgba(16,18,24,.74)}.k2 .g{background:#1c1c1e}
+.g{background:rgba(34,36,44,.93);background:linear-gradient(160deg,rgba(56,60,72,.93),rgba(32,34,42,.94) 45%,rgba(22,24,30,.95));box-shadow:inset 0 .02rem 0 rgba(255,255,255,.28),inset 0 0 0 .01rem rgba(255,255,255,.14),0 .24rem .7rem rgba(0,0,0,.55)}
+.k1 .g{background:rgba(16,18,24,.8)}.k2 .g{background:#1c1c1e}
 #m{position:absolute;left:0;right:0;bottom:6%;text-align:center;font:.3rem/1.3 sans-serif;color:#fff}
 .p1 #m{bottom:auto;top:6%}.s1 #m{font-size:.36rem}.s2 #m{font-size:.42rem}
 #mp{display:inline-block;max-width:94%;box-sizing:border-box;padding:1em 1.3em 1.1em;border-radius:1.5em;text-align:left}
 #mh0{overflow:hidden;padding:0 .4em .7em}#mt{float:left;font-weight:bold}#mc{float:right;color:#e4e5ea;padding-left:2em}
-#mh,#mw{padding:.75em .4em 0;color:#e4e5ea;min-height:1.3em}#mh,#mw{width:0;min-width:100%;box-sizing:border-box}#mw{color:#ffd27a}
-#r0{white-space:nowrap}#r0 button{display:inline-block;vertical-align:top;width:6.2em;height:6.5em;margin:0 .22em;padding:.4em .2em;border:0;border-radius:1em;background:rgba(255,255,255,.13);color:#fff;font:inherit;outline:none;cursor:pointer}
+#mh,#mw{padding:.75em .4em 0;color:#e4e5ea;min-height:1.3em}#mw,#mf{width:0;min-width:100%;box-sizing:border-box}#mf{overflow:hidden}#mv{float:right;padding:.95em .5em 0 1.5em;font-size:.8em;color:#d5d7de}#mh{overflow:hidden}#mw{color:#ffd27a}
+#r0{white-space:nowrap}#r0 button{display:inline-block;vertical-align:top;width:7.4em;height:6.8em;margin:0 .22em;padding:.4em .2em;border:0;border-radius:1em;background:rgba(255,255,255,.13);color:#fff;font:inherit;outline:none;cursor:pointer}
 #r0 svg{display:block;margin:0 auto .45em;width:1.9em;height:1.9em}#r0 span{display:block;font-size:.87em}
-#r0 b{display:block;font-size:.87em;font-weight:normal;color:#c9ccd4;min-height:1.3em}#r0 [data-hot] b{font-weight:bold;color:#fff}#r0 button.on b{color:#111}
+#r0 b{display:block;font-size:.87em;font-weight:normal;color:#e4e5ea;min-height:1.3em}#r0 [data-hot] b{font-weight:bold;color:#fff}#r0 button.on b{color:#111}
 #r0 [data-hot] svg{color:var(--a,#0a84ff)}#r0 .w{display:none}#r0 [data-hot] .w{display:inline}#r0 [data-hot] .x{display:none}
 #r0 button.on{background:#fff;color:#111;box-shadow:0 0 0 .14em var(--a,#0a84ff),0 .14rem .34rem rgba(0,0,0,.5);transform:scale(1.07)}
-.row{overflow:hidden;box-sizing:border-box;width:23.6em;max-width:100%;margin:.18em 0;padding:.5em .8em;border-radius:.7em;background:rgba(255,255,255,.08);cursor:pointer}.row span{float:left}.row b{float:right;font-weight:normal;color:#e4e5ea}
+.row{overflow:hidden;box-sizing:border-box;width:23.6em;max-width:100%;margin:.22em 0;padding:.62em .9em;border-radius:.8em;background:rgba(255,255,255,.09);cursor:pointer}.row span{float:left}.row b{float:right;font-weight:normal;color:#e4e5ea}
 .row i{display:inline-block;width:.8em;height:.8em;margin-right:.4em;border-radius:50%;background:var(--a,#0a84ff);vertical-align:-.06em;box-shadow:0 0 0 .02rem rgba(255,255,255,.6)}
 .row.on{background:#fff;color:#111;box-shadow:0 0 0 .14em var(--a,#0a84ff)}.row.on b{color:#111;font-weight:bold}
 .an #r0 button,.an .row{transition:transform .16s ease-out,background-color .12s}
@@ -1070,11 +1069,25 @@ html,body{margin:0;height:100%;background:#000;overflow:hidden}video,img,canvas{
 @media (prefers-reduced-motion:reduce){.an #t{transition:none}.an #mp{animation:none}.an #r0 button,.an .row{transition:none}}
 /* Upright or narrow pages: buttons take several lines. */
 .up #r0{white-space:normal;text-align:center}.up #r0 button{margin:.22em}.up #d{white-space:pre-wrap;max-width:92%;box-sizing:border-box}
+/* The first thing to do on this TV: large, in the middle, and it stays. After a while it moves to the corner. */
+#a{position:absolute;z-index:4;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.45);text-align:center;color:#fff;font:.34rem/1.35 sans-serif;cursor:pointer}
+#ac{position:absolute;top:50%;left:50%;-webkit-transform:translate(-50%,-50%);transform:translate(-50%,-50%);padding:.42rem .75rem .5rem;border-radius:.6rem;white-space:nowrap}
+#ac svg{display:block;height:4.8rem;width:4.1rem;margin:0 auto .22rem}#ac b{display:block;font-size:.62rem;line-height:1.2}#ac span{color:#e4e5ea}
+.s1 #a{font-size:.4rem}.s2 #a{font-size:.46rem}
+#a.sm{background:none;pointer-events:none}#a.sm #ac{top:auto;left:auto;right:3%;bottom:5%;-webkit-transform:none;transform:none;padding:.16rem .4rem .16rem .2rem;border-radius:.4rem;text-align:left}
+#a.sm #ac>*{display:inline-block;vertical-align:middle}#a.sm svg{height:1.4rem;width:1.2rem;margin:0 .1rem 0 0}#a.sm b{font-size:.3rem;margin-right:.16rem}#a.sm span{font-size:.25rem}
+.up #ac{white-space:normal;width:80%;box-sizing:border-box}
+#hand{transform:translate(0,0)}.an #hand{animation:hand 2s ease-in-out infinite}.an #okb{animation:okb 2s ease-in-out infinite}#okr{opacity:0}.an #okr{animation:okr 2s ease-out infinite}
+@keyframes hand{0%,18%,82%,100%{transform:translate(15px,17px)}42%,56%{transform:translate(0,0)}}
+@keyframes okb{0%,38%,62%,100%{fill:#fff}44%,56%{fill:var(--a,#0a84ff)}}
+@keyframes okr{0%,44%{opacity:0;stroke-width:9}48%{opacity:.95;stroke-width:7}80%,100%{opacity:0;stroke-width:1}}
+@media (prefers-reduced-motion:reduce){.an #hand,.an #okb,.an #okr{animation:none}}
 </style></head>
 <body><div id="l"><svg width="150" height="150" viewBox="0 0 100 100"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#296bdb"/><stop offset="1" stop-color="#1a295c"/></linearGradient></defs><rect width="100" height="100" rx="23" fill="url(#g)"/><rect x="14" y="23" width="72" height="45" rx="6" fill="#fff"/><rect x="18" y="27" width="64" height="37" rx="3" fill="#121a38"/><rect x="36" y="73" width="29" height="5" rx="2.5" fill="#fff"/><path d="M41.500 32V57L47.500 52L51 60.500L56 58L52 50H60Z" fill="#fff"/></svg><p>TellyBeam</p></div><video id="v" muted playsinline></video><canvas id="c" width="1920" height="1080" style="visibility:hidden"></canvas><img id="i" alt="" style="visibility:hidden"><img id="j" alt="" style="visibility:hidden"><canvas id="vg" width="16" height="9" style="visibility:hidden"></canvas><img id="ptr" alt="" style="visibility:hidden"><div id="t" class="g in" role="status" aria-live="polite"><div id="ti"></div><div><b id="s">Connecting to your Mac</b><p id="sp"></p></div></div>
 <div id="o" style="display:none"><svg width="150" height="150" viewBox="0 0 100 100"><defs><linearGradient id="g2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#296bdb"/><stop offset="1" stop-color="#1a295c"/></linearGradient></defs><rect width="100" height="100" rx="23" fill="url(#g2)"/><rect x="14" y="23" width="72" height="45" rx="6" fill="#fff"/><rect x="18" y="27" width="64" height="37" rx="3" fill="#121a38"/><rect x="36" y="73" width="29" height="5" rx="2.5" fill="#fff"/><path d="M41.500 32V57L47.500 52L51 60.500L56 58L52 50H60Z" fill="#fff"/></svg><h1 id="oh"></h1><p id="o1"></p><p id="o2"></p><p id="o3"></p><div id="ol"></div></div>
-<pre id="d" class="g" style="display:none"></pre><div id="m" style="display:none"><div id="mp" class="g"><div id="mh0"><span id="mt"></span><span id="mc"></span></div><div id="r0"><button id="b0"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg><span></span><b></b></button><button id="b1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.500v5h3.500L12 18.500v-13L7.500 9.500z"/><path class="w" d="M15.500 9a4 4 0 0 1 0 6M18 6.500a8 8 0 0 1 0 11"/><path class="x" d="M16 9.500l5 5M21 9.500l-5 5"/></svg><span></span><b></b></button><button id="b2"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3L5 14h6l-1 7 8-11h-6z"/></svg><span></span><b></b></button><button id="b3"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg><span></span><b></b></button><button id="b4"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.500-5.800M20 3.500V8h-4.500"/></svg><span></span><b></b></button><button id="b5"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18"/></svg><span></span><b></b></button><button id="b6"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4H5v16h5M10 12h10M16.500 8.500L20 12l-3.500 3.500"/></svg><span></span><b></b></button></div><div id="r1" style="display:none"></div><div id="mh"></div><div id="mw"></div></div></div>
-<div id="k" style="display:none"><canvas id="kc"></canvas><div id="kp"><h2 id="kh"></h2><p id="kt"></p><button id="k0"></button><button id="k1"></button><button id="k2"></button><button id="k3"></button></div></div>
+<pre id="d" class="g" style="display:none"></pre><div id="m" style="display:none"><div id="mp" class="g"><div id="mh0"><span id="mt"></span><span id="mc"></span></div><div id="r0"><button id="b0"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg><span></span><b></b></button><button id="b1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.500v5h3.500L12 18.500v-13L7.500 9.500z"/><path class="w" d="M15.500 9a4 4 0 0 1 0 6M18 6.500a8 8 0 0 1 0 11"/><path class="x" d="M16 9.500l5 5M21 9.500l-5 5"/></svg><span></span><b></b></button><button id="b2"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3L5 14h6l-1 7 8-11h-6z"/></svg><span></span><b></b></button><button id="b3"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg><span></span><b></b></button><button id="b4"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4H5v16h5M10 12h10M16.500 8.500L20 12l-3.500 3.500"/></svg><span></span><b></b></button></div><div id="r1" style="display:none"></div><div id="mf"><div id="mv"></div><div id="mh"></div></div><div id="mw"></div></div></div>
+<div id="a" style="display:none"><div id="ac" class="g"><svg viewBox="30 0 140 164"><rect x="38" y="4" width="56" height="140" rx="17" fill="#2b2e38" stroke="#9aa0b0" stroke-width="2"/><circle cx="52" cy="18" r="4" fill="#ff5a4d"/><circle cx="66" cy="58" r="23" fill="#3c404d" stroke="#6d7385" stroke-width="1.500"/><path d="M66 38.500l3.500 4h-7zM66 77.500l3.500-4h-7zM46.500 58l4-3.500v7zM85.500 58l-4-3.500v7z" fill="#c9ccd4"/><circle id="okr" cx="66" cy="58" r="17" fill="none" stroke="#fff"/><circle id="okb" cx="66" cy="58" r="11.500" fill="#fff"/><text x="66" y="61.500" font-size="9.500" font-weight="bold" font-family="sans-serif" text-anchor="middle" fill="#14161c">OK</text><g fill="#5a6070"><circle cx="52" cy="96" r="4.500"/><circle cx="66" cy="96" r="4.500"/><circle cx="80" cy="96" r="4.500"/><circle cx="52" cy="112" r="4.500"/><circle cx="66" cy="112" r="4.500"/><circle cx="80" cy="112" r="4.500"/></g><g id="hand"><g transform="translate(71 63) rotate(-38)" stroke="#14161c" stroke-width="2" stroke-linejoin="round"><path d="M-8 9a8 8 0 0 1 16 0v31c0-9 14-8 14 1 1-8 13-7 13 2 1-7 12-5 12 3v26c0 16-9 25-24 25h-9c-9 0-14-4-19-12l-15-25c-5-9 6-15 12-7z" fill="#fff"/><path d="M8 40v14M22 41v13M35 43v11" fill="none" stroke-linecap="round"/><path d="M-4.500 9.500a4.500 4.500 0 0 1 9 0v3h-9z" fill="#d9dce6" stroke="none"/></g></g></svg><b id="ab"></b><span id="as"></span></div></div>
+<div id="k" style="display:none"><canvas id="kc"></canvas><h2>Which looks more natural?</h2><div class="kn" id="k1"><b>1</b><span></span></div><div class="kn" id="k2"><b>2</b><span></span></div><p id="kt">Stay in your usual seat, and choose 1 or 2 on the Mac.</p></div>
 <script>
 var base=location.pathname.replace(/\\/+$/,''),v=document.getElementById('v'),im=document.getElementById('i'),t=document.getElementById('t'),s=document.getElementById('s');
 var gen=0,simple=false,stop=null,hideTimer=0,soundOn=false,armed=false;
@@ -1085,7 +1098,7 @@ var ICON={bolt:'<path d="M13 3L5 14h6l-1 7 8-11h-6z"/>',play:'<rect x="3" y="5" 
  wifi:'<path d="M3 9.500a13 13 0 0 1 18 0M6.200 13a8.500 8.500 0 0 1 11.600 0M9.300 16.300a4 4 0 0 1 5.400 0M12 19.500v.01"/>',warn:'<path d="M12 4L2.800 20h18.400zM12 10v4.500M12 17.300v.01"/>',good:'<path d="M5 12.500l4.500 4.500L19 7.500"/>'};
 var cur={id:'link',ms:0,rank:2},line=[],curTimer=0;
 function icon(k){el('ti').innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'+ICON[k]+'</svg>'}
-function banner(id,kind,title,text,ms,rank){if(rank<(LOOK.tell||0))return;var b={id:id,kind:kind,title:title,text:text,ms:ms,rank:rank,at:Date.now()};
+function banner(id,kind,title,text,ms,rank){if(rank<(LOOK.tell||0)||!rank&&!armed)return;var b={id:id,kind:kind,title:title,text:text,ms:ms,rank:rank,at:Date.now()};
  line=line.filter(function(x){return x.id!==id});
  if(shown()||off){if(rank&&!off)line.push(b);return}
  if(!cur||cur.id===id||rank>cur.rank||id==='mode'&&!cur.rank){if(cur&&cur.id!==id&&cur.rank)line.unshift(cur);return put(b)}
@@ -1100,11 +1113,16 @@ function fitBanner(){if(t.style.display!=='none')squeeze(t,t,PW*(PH>PW?0.94:0.6)
 // The connection as the person sees it. new: not yet connected, ok, lost: the network failed, player: only the video stopped.
 var state0='new',lateN=0,lateAt=0,waitAt=0,waitN=0,modeAt=0,sizeAt=0,tall0=0;
 function live(){if(state0==='ok')return;var was=state0;state0='ok';
- if(!armed)banner('link','tv','Connected to your Mac','Press OK on the remote for sound and full screen.',12000,2);
+ if(!armed){clear('link');press()}
  else if(was==='new')banner('link','tv','Connected to your Mac',ext?'This TV is the second screen.':'This TV shows a copy of its screen.',4000,0);
  else banner('link','good',was==='player'?'Video is playing again':'Connected again','',2500,1);
  if(cur&&cur.id==='link'&&!cur.ms)done();
  var a=last&&last.app;try{var o=localStorage.getItem('app');if(a){if(o&&o!==a)banner('app','good','TellyBeam was updated','Now version '+a+'.',4000,0);localStorage.setItem('app',a)}}catch(e){}}
+// Browsers allow sound and full screen only after a press, so the page has to ask for one.
+var askedAt=0;
+function press(){var a=el('a'),on=!armed&&state0==='ok'&&!off&&!bye&&!shown()&&!SEAT&&!choosing;if(!on){a.style.display='none';return}
+ if(!askedAt)askedAt=Date.now();var snd=!last||last.sound!==false;el('ab').textContent=TV?'Press OK':/Android|iPhone|iPad/.test(navigator.userAgent)?'Tap the screen':'Click anywhere';
+ el('as').textContent=(TV?'on the remote ':'')+(snd?'for full screen and sound':'for full screen');a.className=Date.now()-askedAt>30000?'sm':'';a.style.display='block'}
 function trouble(player){if(state0==='new')return;state0=player?'player':'lost';
  banner('link','warn',player?'Restarting the video':'Connection interrupted',player?'It stopped on this TV. Just a moment.':'Trying to reach the Mac again.',0,1)}
 function modeNow(q){var d=Date.now();if(state0!=='ok')return;modeAt=d;
@@ -1280,10 +1298,10 @@ function pointDraw(){var see=mpOn&&MP&&!off&&PW&&(top0==='c'||top0==='v'&&auto&&
 setInterval(function(){if(ptr.style.visibility==='visible'){if(!link||link.readyState!==1)mpOn=false;pointDraw()}},500);
 // Viewing angle, done here when this TV is quick enough: the picture on top (canvas or video) is drawn once more through WebGL
 // with the same correction as Sources/Angle.swift. The Mac says from which moment of the film its pictures come uncorrected.
-var AN=null,angleN=0,vg=el('vg'),gl=null,bent=-1,vgCan=0,slow=0,tries=0,againAt=0,cost=0,keepTill=0,glWhy='',trying=false,soon=false,loopOn=false,paints=0,shownAt=-1;
-var angleText=null,newsT=0,askN=null;
+var AN=null,angleN=0,vg=el('vg'),gl=null,bent=-1,vgCan=0,slow=0,tries=0,againAt=0,cost=0,keepTill=0,glWhy='',glP=null,trying=false,soon=false,loopOn=false,paints=0,shownAt=-1;
+var angleText=null,newsT=0;
 var modeAsk=null;
-function angleIs(a){if(!a)return;if(modeAsk!==null&&a.modeN>modeAsk&&a.mode)setMode(a.mode==='auto'&&!canAuto?'quick':a.mode);modeAsk=a.modeN||0;if(askN!==null&&a.ask>askN)seatOpen();askN=a.ask;if(angleText!==null&&a.text!==angleText&&!SEAT)banner('angle','tv','Viewing angle',a.text,2500,1);angleText=a.text;var had=AN;angleN=a.n;AN=a.curve?a:null;if(!AN){if(had)hideAngle();return}
+function angleIs(a){if(!a)return;if(modeAsk!==null&&a.modeN>modeAsk&&a.mode)setMode(a.mode==='auto'&&!canAuto?'quick':a.mode);modeAsk=a.modeN||0;seatShow(a.two);if(angleText!==null&&a.text!==angleText&&!SEAT)banner('angle','tv','Viewing angle',a.text,2500,1);angleText=a.text;var had=AN;angleN=a.n;AN=a.level?a:null;if(!AN){if(had)hideAngle();return}
  if(vgCan&&a.can!==vgCan)note(vgCan>0?'angle: tv ok '+cost.toFixed(1)+' ms':'angle: tv slow');paintSoon();loop()}
 function onScreen(){if(off)return null;if(auto)return top0==='v'?v:top0==='c'?cv:null;return simple?(cv.style.visibility==='visible'?cv:null):v}
 function isRaw(){if(!AN)return false;var x=onScreen(),f=x===v?seen():drawn;return f===null||f>=AN.from?AN.raw:AN.was}
@@ -1294,16 +1312,14 @@ function glStart(){if(gl)return !gl.isContextLost();var o={alpha:false,depth:fal
  var hp=gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER,gl.HIGH_FLOAT),P=gl.createProgram();
  function add(t,x){var h=gl.createShader(t);gl.shaderSource(h,x);gl.compileShader(h);if(!gl.getShaderParameter(h,gl.COMPILE_STATUS))glWhy+=': '+gl.getShaderInfoLog(h);gl.attachShader(P,h)}
  add(gl.VERTEX_SHADER,'attribute vec2 a;varying vec2 u;void main(){u=vec2(a.x+1.,1.-a.y)*.5;gl_Position=vec4(a,0.,1.);}');
- add(gl.FRAGMENT_SHADER,'precision '+(hp&&hp.precision>0?'highp':'mediump')+' float;varying vec2 u;uniform sampler2D t,m;float f(float x){return texture2D(m,vec2((x*255.+.5)/256.,.5)).r;}void main(){vec3 c=texture2D(t,u).rgb;'+
-  'gl_FragColor=vec4(f(c.r),f(c.g),f(c.b),1.);}');
+ add(gl.FRAGMENT_SHADER,'precision '+(hp&&hp.precision>0?'highp':'mediump')+' float;varying vec2 u;uniform sampler2D t;uniform vec3 p;void main(){float g=exp2(p.x*max(0.,1.+dot(p.yz,u*2.-1.)));gl_FragColor=vec4(pow(texture2D(t,u).rgb,vec3(g)),1.);}');
  gl.linkProgram(P);if(!gl.getProgramParameter(P,gl.LINK_STATUS)){glWhy=(glWhy+': '+gl.getProgramInfoLog(P)+' error '+gl.getError()).slice(0,300);return false}gl.useProgram(P);
  gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);var at=gl.getAttribLocation(P,'a');gl.enableVertexAttribArray(at);gl.vertexAttribPointer(at,2,gl.FLOAT,false,0,0);
- var T=[gl.TEXTURE_MIN_FILTER,gl.LINEAR,gl.TEXTURE_MAG_FILTER,gl.LINEAR,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE];for(var tn=1;tn>=0;tn--){gl.activeTexture(gl.TEXTURE0+tn);gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());for(i=0;i<8;i+=2)gl.texParameteri(gl.TEXTURE_2D,T[i],T[i+1])}
- gl.uniform1i(gl.getUniformLocation(P,'t'),0);gl.uniform1i(gl.getUniformLocation(P,'m'),1);bent=-1;
+ var T=[gl.TEXTURE_MIN_FILTER,gl.LINEAR,gl.TEXTURE_MAG_FILTER,gl.LINEAR,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE];gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());for(i=0;i<8;i+=2)gl.texParameteri(gl.TEXTURE_2D,T[i],T[i+1]);
+ gl.uniform1i(gl.getUniformLocation(P,'t'),0);glP=gl.getUniformLocation(P,'p');bent=-1;
  vg.addEventListener('webglcontextlost',function(e){e.preventDefault();giveUp('lost')});return true}
 // Draws one picture. With timed, it waits until the graphics chip is done and returns the milliseconds it all took.
-function bend(){var b=new Uint8Array(256),i,x,k,c=AN.curve;for(i=0;i<256;i++){x=i/255*32;k=Math.min(31,Math.floor(x));b[i]=Math.round(255*(c[k]+(c[k+1]-c[k])*(x-k)))}
- gl.activeTexture(gl.TEXTURE1);gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);gl.texImage2D(gl.TEXTURE_2D,0,gl.LUMINANCE,256,1,0,gl.LUMINANCE,gl.UNSIGNED_BYTE,b);gl.activeTexture(gl.TEXTURE0);bent=AN.n}
+function bend(){gl.uniform3f(glP,AN.level,AN.tx,AN.ty);bent=AN.n}
 function drawAngle(x,timed){var w=wall();if(bent!==AN.n)bend();gl.texImage2D(gl.TEXTURE_2D,0,gl.RGB,gl.RGB,gl.UNSIGNED_BYTE,x);gl.drawArrays(gl.TRIANGLES,0,3);
  if(timed)gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(4));return (wall()-w)*1000}
 // The Mac needs a moment to take over, so carry on until its corrected pictures arrive.
@@ -1331,38 +1347,26 @@ function loop(){if(loopOn)return;loopOn=true;var n=0,from=wall(),late=0,cb=!!v.r
   n++;var s=wall()-from;if(s>4){late=vgCan>0&&!v.paused&&!document.hidden&&vg.style.visibility==='visible'&&n/s<20?late+1:0;n=0;from=wall();if(late>1&&vgCan>0){late=0;giveUp('few pictures')}}
   go()}
  go()}
-// Matching the picture to the seat. Fine black and white lines give a known half of the light from every direction, whatever the panel
-// does to grays. The person makes the plain box look the same; that gray is what this TV needs, seen from there. Each later step
-// mixes a gray already found with black or white, which gives a quarter, an eighth, a sixteenth and three quarters.
-var SEAT=null,seatPrev=0,seatDir=0,SMARK=[72,99,136,186,224],SSTEP=[[3,-1,-2],[2,-1,3],[1,-1,2],[0,-1,1],[4,3,-2]],SEND=5;
-function seatRef(i){return i===-1?0:i===-2?255:SEAT.g[i]}
-function seatOpen(){if(off)return;if(custom)customize(false);if(shown())hide();if(choosing)macClose();SEAT={i:0,g:SMARK.slice(),on:1};el('k').style.display='block';note('seat: started');seatDraw();cursor()}
-function seatClose(){if(!SEAT)return;SEAT=null;el('k').style.display='none';cursor()}
-function seatSend(){var x=new XMLHttpRequest();x.open('GET',base+'/seat?on='+SEAT.on+'&p='+SEAT.g.join(','));x.send()}
-// The box may not pass the grays next to it, or the result would turn back on itself.
-function seatRange(m){var g=SEAT.g,lo=Math.ceil(SMARK[m]*0.15),hi=Math.min(252,Math.floor(SMARK[m]*1.35));
- if(m<3)hi=Math.min(hi,g[m+1]-6);if(m===4)lo=Math.max(lo,g[3]+6);return [lo,hi]}
-function seatDraw(){if(!SEAT)return;var c=el('kc'),i=SEAT.i,see=i>=SEND,b=[['k0','Darker'],['k1','Lighter'],['k2',i<SEND-1?'Next':'Compare'],['k3',i?'Back':'Cancel']],n;
- el('k').className=see?'see':'';el('kh').textContent=see?(SEAT.on?'With the correction':'Without the correction'):'Match '+(i+1)+' of '+SEND;
- el('kt').textContent=see?'Press left or right to compare from your seat. Press OK to keep what you see now.':'Stay in your usual seat. Press left or right until the box in the middle blends into the lines around it, then press OK. Squinting helps.';
- if(see)b=[['k0','Without'],['k1','With'],['k2','Keep this'],['k3','Match again']];
- for(n=0;n<4;n++){el(b[n][0]).textContent=b[n][1];el(b[n][0]).className=n===2||see&&n===SEAT.on?'on':''}
- if(see)return;
- var d=window.devicePixelRatio||1,W=Math.round(PW*d),H=Math.round(PH*d),x=c.getContext('2d'),w=Math.round(W*0.62),h=Math.round(H*0.56),X=(W-w)>>1,Y=Math.round(H*0.06),S=SSTEP[i],z=Math.max(1,Math.round(Math.min(W/1920,H/1080)*3)),y;
- if(c.width!==W||c.height!==H){c.width=W;c.height=H}
- function gray(v){return 'rgb('+v+','+v+','+v+')'}
- h-=h%(2*z);x.fillStyle='#000';x.fillRect(0,0,W,H);x.fillStyle=gray(seatRef(S[1]));x.fillRect(X,Y,w,h);x.fillStyle=gray(seatRef(S[2]));for(y=0;y<h;y+=2*z)x.fillRect(X,Y+y,w,z);
- x.fillStyle=gray(SEAT.g[S[0]]);x.fillRect(X+Math.round(w*0.3),Y+2*z*Math.round(h*0.14/z),Math.round(w*0.4),2*z*Math.round(h*0.22/z))}
-function seatStep(up){if(SEAT.i>=SEND){var on=up?1:0;if(on!==SEAT.on){SEAT.on=on;seatSend()}return seatDraw()}
- var d=Date.now(),m=SSTEP[SEAT.i][0],r=seatRange(m),far=d-seatPrev<350&&seatDir===up?6:2;seatPrev=d;seatDir=up;
- SEAT.g[m]=Math.max(r[0],Math.min(r[1],SEAT.g[m]+(up?far:-far)));seatDraw()}
-function seatNext(){var g=SEAT.g,i=SEAT.i,m;if(i>=SEND){note('seat: kept '+(SEAT.on?'on':'off'));var on=SEAT.on;seatClose();banner('angle','tv','Viewing angle',on?'Matched to your seat':'Off',2500,1);return}
- SEAT.i++;if(i===SEND-1){SEAT.on=1;seatSend();return seatDraw()}
- // Start the next box where this one suggests.
- m=SSTEP[i+1][0];var was=SSTEP[i][0],k=g[was]/SMARK[was],r=seatRange(m);g[m]=Math.max(r[0],Math.min(r[1],Math.round(m===4?(g[3]+255)/2:SMARK[m]*k)));seatDraw()}
-function seatBack(){if(!SEAT.i)return seatClose();if(SEAT.i>=SEND){SEAT.i=0;SEAT.g=SMARK.slice()}else SEAT.i--;seatDraw()}
-function seatMove(side,fwd){if(side)seatStep(fwd);else if(!fwd)seatBack()}
-function seatClick(e){for(var i=0;i<4;i++)if(el('k'+i).contains(e.target))return i<2?seatStep(i===1):i===2?seatNext():seatBack();if(ctl!=='free')seatNext()}
+// Choosing how strong the correction has to be. The Mac asks, this page only shows picture 1 and 2; Back on the remote ends it.
+var SEAT=null,seatGone=0;
+function seatShow(c){if(!c||c.n===seatGone)return seatClose();if(off||SEAT&&SEAT.n===c.n)return;if(!SEAT){if(custom)customize(false);if(shown())hide();if(choosing)macClose();note('compare: shown')}
+ SEAT=c;el('k').style.display='block';el('k1').lastChild.textContent=c.last?'Original':'';el('k2').lastChild.textContent=c.last?'Adjusted':'';press();try{seatDraw()}catch(e){note('compare: '+e.message)}cursor()}
+function seatClose(){if(!SEAT)return;SEAT=null;el('k').style.display='none';cursor();press()}
+function seatEnd(){seatGone=SEAT.n;seatClose();var x=new XMLHttpRequest();x.open('GET',base+'/seat?stop');x.send()}
+// A small scene with what washes out first: faces, evening light, dark clothes, and steps from black to white.
+function scene(x,X,Y,w,h){function box(c,a,b,d,e){x.fillStyle=c;x.fillRect(X+a*w,Y+b*h,d*w,e*h)}function dot(c,a,b,d,e){x.fillStyle=c;x.beginPath();x.save();x.translate(X+a*w,Y+b*h);x.scale(d*w,e*w);x.arc(0,0,1,0,7);x.restore();x.fill()}
+ var g=x.createLinearGradient(0,Y,0,Y+h*0.7);g.addColorStop(0,'#1f3a68');g.addColorStop(0.55,'#a4637a');g.addColorStop(1,'#f0b070');x.save();x.beginPath();x.rect(X,Y,w,h);x.clip();x.fillStyle=g;x.fillRect(X,Y,w,h);
+ dot('#ffe2a0',0.78,0.36,0.06,0.06);dot('#4c4a66',0.2,0.95,0.45,0.3);dot('#383c55',0.8,0.98,0.5,0.28);box('#20283a',0,0.72,1,0.28);
+ dot('#26222c',0.3,0.84,0.17,0.17);dot('#1a2a2c',0.62,0.86,0.17,0.17);box('#c98f6c',0.27,0.55,0.06,0.12);box('#70452e',0.59,0.57,0.06,0.12);
+ dot('#2a1c18',0.3,0.42,0.094,0.105);dot('#e2ad88',0.3,0.46,0.075,0.092);dot('#15110f',0.62,0.44,0.094,0.105);dot('#875539',0.62,0.48,0.075,0.092);
+ for(var i=0;i<4;i++)box(['#3a3442','#322e3a','#2f4043','#253638'][i],i<2?0.24:0.56,0.76+i%2*0.05,0.12,0.02);
+ for(i=0;i<12;i++){var v=Math.round(i*255/11);box('rgb('+v+','+v+','+v+')',i/12,0.9,1/12+0.002,0.1)}x.restore()}
+// The same sum as ViewingAngle.level in Sources/Angle.swift, worked out once for every 16 dots.
+function seatDraw(){if(!SEAT)return;var c=el('kc'),x=c.getContext('2d'),W=Math.min(1280,Math.round(PW)),H=Math.round(W*PH/PW),w=Math.round(W*0.455),h=Math.round(H*0.6),Y=Math.round(H*0.17),z=16;c.width=W;c.height=H;x.fillStyle='#000';x.fillRect(0,0,W,H);
+ for(var n=0;n<2;n++){var X=n?W-w-Math.round(W*0.035):Math.round(W*0.035);scene(x,X,Y,w,h);var L=SEAT.two[n];if(!L)continue;var I=x.getImageData(X,Y,w,h),D=I.data,T=[];
+  for(var b=0;b<h;b+=z)for(var a=0;a<w;a+=z){var g=Math.pow(2,L*Math.max(0,1+SEAT.tx*(2*(X+a+z/2)/W-1)+SEAT.ty*(2*(Y+b+z/2)/H-1))),i,j,k;for(i=0;i<256;i++)T[i]=Math.round(255*Math.pow(i/255,g));
+   for(j=b;j<Math.min(h,b+z);j++)for(i=a;i<Math.min(w,a+z);i++){k=(j*w+i)*4;D[k]=T[D[k]];D[k+1]=T[D[k+1]];D[k+2]=T[D[k+2]]}}
+  x.putImageData(I,X,Y)}}
 // A saved page can find Macs that are casting, also after the network gave them other addresses. Nothing answers for the whole network,
 // so it asks the nearby addresses one by one: the ones it knows first, then this TV's own network, then the usual home networks.
 var found=[],msel=0,seeking=0,seekAt=0,sweeps=0,choosing=false,goTimer=0,myMac=null,PORTS=[8080,8090,8888];
@@ -1572,7 +1576,7 @@ function isFull(){return !!(document.fullscreenElement||document.webkitFullscree
 function setFull(on){var d=document,e=d.documentElement,f=on?(e.requestFullscreen||e.webkitRequestFullscreen):(d.exitFullscreen||d.webkitExitFullscreen);
  if(f&&isFull()!==on){var p=f.call(on?e:d);if(p&&p['catch'])p['catch'](function(){})}}
 function setSound(on){soundOn=on;mute();if(gain)gain.gain.value=on?1:0;if(tele){tele.muted=!on;if(on&&tele.paused){var pp=tele.play();if(pp&&pp['catch'])pp['catch'](function(){})}}if(on&&ctx&&ctx.resume)try{ctx.resume()}catch(e){}}
-function full(){armed=true;setSound(true);setFull(true);clear('link')}
+function full(){armed=true;setSound(true);setFull(true);clear('link');press()}
 
 // Menu for a TV remote. Many remotes move a mouse pointer: moving it opens the menu, and OK clicks. Others send arrow keys.
 // The first OK is always sound and full screen.
@@ -1580,21 +1584,27 @@ var menu=el('m'),mt=el('mt'),sel=0,menuTimer=0,noted=0,custom=false,sync0=0;
 // What the person can change. It is kept on this TV.
 var LOOK={accent:0,size:0,pos:0,glass:0,clock:1,anim:1,dev:0,ctl:0,tell:0};
 var accents=[['Blue','#0a84ff'],['Purple','#bf5af2'],['Pink','#ff375f'],['Orange','#ff9f0a'],['Green','#30d158'],['White','#ffffff']];
-var opts=[{k:'accent',t:'Color',v:accents.map(function(a){return a[0]}),h:'Changes the highlight color.'},
- {k:'size',t:'Text size',v:['Standard','Large','Extra large'],h:'Larger text is easier to read from the sofa.'},
- {k:'pos',t:'Menu position',v:['Bottom','Top'],h:'Move the menu away from what you are watching.'},
- {k:'glass',t:'Background',v:['Glass','Clear','Solid'],h:'Solid is the easiest to read.'},
- {k:'clock',t:'Clock',v:['Off','On'],h:'Shows the time in this menu.'},
- {k:'anim',t:'Animations',v:['Off','On'],h:'Turn off if the menu feels slow.'},
- {k:'sync',t:'Sound timing',h:'Use this if sound and picture do not match. Each step is 0.05 s.'},
- {k:'tell',t:'Notifications',v:['All','Important','Off'],h:'Important shows only problems and advice.'},
- {k:'ctl',t:'Remote control',v:['Automatic','Arrows','Pointer'],h:''},
- {k:'seat',t:'Viewing angle',a:'Match my seat',h:'Matches the picture to where you sit. Takes about a minute. Press OK.'},
- {k:'macs',t:'Other Macs',a:'Find',h:'Shows every Mac that is casting on this network. Press OK.'},
- {k:'app',t:'Install on this TV',a:'How',h:''},
- {k:'dev',t:'Developer info',v:['Off','On'],h:'Shows live details about the stream.'},
- {k:'reset',t:'Reset to standard',h:'Puts everything here back as it was. Press OK.'},
- {k:'done',t:'Done',h:'Back to the menu. Press OK.'}];
+// Settings has a short first page (p 0) and three pages behind it, so that no list is long.
+var PAGES=['Settings','','Menu look','This TV','Help'],page=0;
+var opts=[{k:'sync',p:0,t:'Sound timing',h:'Use this if sound and picture do not match. Each step is 0.05 s.'},
+ {k:'go',go:2,p:0,t:'Menu look',a:'›',h:'Color, text size, position, clock and animations.'},
+ {k:'go',go:3,p:0,t:'This TV',a:'›',h:'Notifications, remote control, other Macs and installing.'},
+ {k:'go',go:4,p:0,t:'Help',a:'›',h:'If the picture is stuck, version and details.'},
+ {k:'size',p:2,t:'Text size',v:['Standard','Large','Extra large'],h:'Larger text is easier to read from the sofa.'},
+ {k:'accent',p:2,t:'Color',v:accents.map(function(a){return a[0]}),h:'Changes the highlight color.'},
+ {k:'pos',p:2,t:'Position',v:['Bottom','Top'],h:'Move the menu away from what you are watching.'},
+ {k:'glass',p:2,t:'Background',v:['Glass','Clear','Solid'],h:'Solid is the easiest to read.'},
+ {k:'clock',p:2,t:'Clock',v:['Off','On'],h:'Shows the time in this menu.'},
+ {k:'anim',p:2,t:'Animations',v:['Off','On'],h:'Turn off if the menu feels slow.'},
+ {k:'tell',p:3,t:'Notifications',v:['All','Important','Off'],h:'Important shows only problems and advice.'},
+ {k:'ctl',p:3,t:'Remote control',v:['Automatic','Arrows','Pointer'],h:''},
+ {k:'macs',p:3,t:'Other Macs',a:'Find',h:'Shows every Mac that is casting on this network. Press OK.'},
+ {k:'app',p:3,t:'Install on this TV',a:'How',h:''},
+ {k:'again',p:4,t:'Picture is stuck',a:'Reconnect',h:'Connects to the Mac again. Press OK.'},
+ {k:'dev',p:4,t:'Stream details',v:['Off','On'],h:'Shows live details about the connection.'},
+ {k:'reset',p:4,t:'Reset all settings',a:'Reset',h:'Puts all settings on this TV back as they were. Press OK.'},
+ {k:'ver',p:4,t:'Version',a:'',h:'The version of TellyBeam on the Mac. This page always matches it.'},
+ {k:'done',p:-1,t:'Done',h:''}];
 try{var kept=JSON.parse(localStorage.getItem('look')||'{}');for(var kk in LOOK)if(kept[kk]>=0&&kept[kk]<9)LOOK[kk]=kept[kk]|0}catch(e){}
 function dress(){var c=accents[LOOK.accent]||accents[0];document.documentElement.className='s'+LOOK.size+' p'+LOOK.pos+' k'+LOOK.glass+(LOOK.anim?' an':'')+(LOOK.dev?' dv':'')+(custom?' cu':'');
  try{document.documentElement.style.setProperty('--a',c[1])}catch(e){}dev()}
@@ -1627,15 +1637,17 @@ function fitDev(){var d=el('d'),n=d.textContent.length;if(d.style.display==='non
  squeeze(d,d,w,h)}
 function fitOff(){var o=el('o');if(o.style.display!=='none')squeeze(o,o,PW,PH)}
 // Some TV browsers change the page size without saying so, for example when their address bar goes away.
-setInterval(function(){var e=document.documentElement;if(PW&&((window.innerWidth||e.clientWidth)!==PW||(window.innerHeight||e.clientHeight)!==PH))fit()},1000);
+setInterval(function(){press();var e=document.documentElement;if(PW&&((window.innerWidth||e.clientWidth)!==PW||(window.innerHeight||e.clientHeight)!==PH))fit()},1000);
 window.addEventListener('resize',fit);window.addEventListener('orientationchange',function(){setTimeout(fit,300)});window.addEventListener('load',fit);
 dress();
 var bt=[],rw=[];
 function hover(i,row){return function(){if(ctl==='free'&&custom===row&&shown())pick(i)}}
-for(var bi=0;bi<7;bi++){bt.push(el('b'+bi));bt[bi].onmouseover=hover(bi,false)}
+for(var bi=0;bi<5;bi++){bt.push(el('b'+bi));bt[bi].onmouseover=hover(bi,false)}
 for(var ri=0;ri<opts.length;ri++){var rd=document.createElement('div');rd.className='row';rd.innerHTML='<span></span><b></b>';rd.firstChild.textContent=opts[ri].t;rd.onmouseover=hover(ri,true);el('r1').appendChild(rd);rw.push(rd)}
 function shown(){return menu.style.display!=='none'}
-function values(){for(var i=0;i<opts.length;i++){var o=opts[i],b=rw[i].lastChild,x='';
+function openPage(p){page=p;for(var i=0;i<opts.length;i++)rw[i].style.display=opts[i].p===page||opts[i].p<0?'':'none';rw[opts.length-1].firstChild.textContent=page?'Back':'Done';values();label();sel=0;pick(0);fitMenu()}
+function up(){if(page){var p=page;openPage(0);return pick(p-1)}customize(false);pick(3)}
+function values(){for(var i=0;i<opts.length;i++){var o=opts[i],b=rw[i].lastChild,x='';if(o.k==='ver'){b.textContent=last&&last.app||'';continue}
   if(o.v)x=o.v[LOOK[o.k]]||o.v[0];else if(o.a)x=o.k==='app'?(alone?'Installed':offer?'Install':'How'):o.a;else if(o.k==='sync')x=sync?Math.abs(sync)/1000+' s '+(sync>0?'later':'earlier'):'Normal';
   b.textContent=(o.v||o.k==='sync')?'‹  '+x+'  ›':x;
   if(o.k==='accent')b.insertBefore(document.createElement('i'),b.firstChild)}}
@@ -1644,25 +1656,26 @@ function change(d){var o=opts[sel];if(!o)return;
  else if(o.v){LOOK[o.k]=(LOOK[o.k]+d+o.v.length)%o.v.length;keep()}
  values();stay()}
 function keep(){dress();try{localStorage.setItem('look',JSON.stringify(LOOK))}catch(e){}label();fitMenu()}
-function customize(on){custom=on;dress();el('r0').style.display=on?'none':'';el('r1').style.display=on?'':'none';
- if(on){sync0=sync;values()}
+function customize(on){custom=on;page=0;dress();el('r0').style.display=on?'none':'';el('r1').style.display=on?'':'none';
+ if(on){sync0=sync;openPage(0)}
  else if(sync!==sync0){try{localStorage.setItem('sync',sync)}catch(e){}note('sound timing '+sync);sync0=sync;if(simple)sound();else video()}
  label();fitMenu()}
-function hide(){if(custom)customize(false);menu.style.display='none';next();devLen=0;fitDev();cursor();clearTimeout(menuTimer);if(document.activeElement&&document.activeElement.blur)document.activeElement.blur()}
+function hide(){setTimeout(press,0);if(custom)customize(false);menu.style.display='none';next();devLen=0;fitDev();cursor();clearTimeout(menuTimer);if(document.activeElement&&document.activeElement.blur)document.activeElement.blur()}
 function hint(){var x=[isFull()?'Press OK to leave full screen.':'Press OK to fill the whole screen.',
   soundOn?'The Mac\\'s sound plays here. Press OK to turn it off.':'Sound is off. Press OK to play the Mac\\'s sound on this TV.',
   mode==='auto'?'Auto: quick while you use the mouse, smooth when you stop. OK: Quick only.':mode==='quick'?'Quick: always fast, best for working. Press OK for Smooth only.':'Smooth: always best for films, slower mouse. Press OK for '+(canAuto?'Auto.':'Quick.'),
-  'Color, text size, position, sound timing and more.','Press OK if the picture is stuck.','Closes this menu. Casting goes on.','Leaves this page and brings the pointer back.'];
- var oo=opts[sel<0?0:sel];el('mh').textContent=custom?(oo&&oo.k==='app'?appHow():oo&&oo.k==='ctl'?'In use now: '+CTL[ctl]+'.':oo?oo.h:''):sel<0?'':!armed&&sel===0?'Press OK for sound and full screen.':x[sel]}
-function pick(i){var tall=el('mp').offsetHeight;var set=custom?rw:bt,n=set.length;sel=(i+n)%n;for(var k=0;k<n;k++){set[k].className=(custom?'row ':'')+(k===sel?'on':'')}hint();if(el('mp').offsetHeight>tall)fitMenu();stay()}
+  'Sound timing, how this menu looks, other Macs and help.','Leaves this page and brings the pointer back.'];
+ var oo=opts[sel<0?0:sel];el('mh').textContent=custom?(oo&&oo.k==='done'?(page?'Back to Settings.':'Back to the menu.'):oo&&oo.k==='app'?appHow():oo&&oo.k==='ctl'?'In use now: '+CTL[ctl]+'.':oo?oo.h:''):sel<0?'':!armed&&sel===0?'Press OK for sound and full screen.':x[sel]}
+function pick(i){var tall=el('mp').offsetHeight;var set=custom?rw:bt,n=set.length;var step=i<sel?-1:1;sel=(i+n)%n;while(custom&&rw[sel].style.display==='none')sel=(sel+step+n)%n;for(var k=0;k<n;k++){set[k].className=(custom?'row ':'')+(k===sel?'on':'')}hint();if(el('mp').offsetHeight>tall)fitMenu();stay()}
 function stay(){clearTimeout(menuTimer);menuTimer=setTimeout(hide,custom?30000:ctl==='free'?5000:10000)}
 // The name of a button never changes. Its state is written below it, and only things that are on get the color.
 function text(i,x,state,on){var b=bt[i];b.querySelector('span').textContent=x;b.lastChild.textContent=state||'';if(on)b.setAttribute('data-hot','1');else b.removeAttribute('data-hot')}
 function label(){var d=new Date(),h=d.getHours(),m=d.getMinutes();
- mt.textContent=custom?'Customize':(mode==='auto'?'Auto is on: '+(simple?'quick now':'smooth now'):simple?'Quick mode is on':'Smooth video is on')+(last&&last.late&&simple?' · about '+last.late.toFixed(2)+' s behind the Mac':'');
+ mt.textContent=custom?PAGES[page]:(mode==='auto'?'Auto is on: '+(simple?'quick now':'smooth now'):simple?'Quick mode is on':'Smooth video is on')+(last&&last.late&&simple?' · about '+last.late.toFixed(2)+' s behind the Mac':'');
  el('mc').textContent=LOOK.clock?h+':'+(m<10?'0':'')+m:'';
  var w=!custom&&last&&last.tip||'';el('mw').textContent=w;el('mw').style.display=w?'':'none';
- var f=isFull();text(0,'Full screen',f?'On':'Off',f);text(1,'Sound',soundOn?'On':'Off',soundOn);text(2,'Picture mode',mode==='auto'?'Auto':mode==='quick'?'Quick':'Smooth');text(3,'Customize');text(4,'Reconnect');text(5,'Close menu');text(6,'Exit')}
+ var f=isFull();text(0,'Full screen',f?'On':'Off',f);text(1,'Sound',soundOn?'On':'Off',soundOn);text(2,'Picture mode',mode==='auto'?'Auto':mode==='quick'?'Quick':'Smooth');text(3,'Settings');text(4,'Exit');
+ el('mv').textContent=!custom&&last&&last.app?'TellyBeam '+last.app:''}
 var mx=-1,my=-1,lastMove=0,lastStep=0,ax=0,ay=0,spent=false,told2=0;
 // Remotes come in three kinds, and some TVs can switch between them at any time, so every press is judged afresh:
 // keys: arrow buttons send keys. push: arrow buttons nudge a pointer, always exactly along one axis. free: a real pointer (air mouse,
@@ -1682,13 +1695,13 @@ function kind(dx,dy,now){if(LOOK.ctl)return LOOK.ctl===2?'free':'push';
  if(dx&&dy){straight=0;diag.push(now);while(now-diag[0]>1000)diag.shift();if(diag.length>2)return 'free'}
  else if(now-lastMove>220&&++straight>3&&TV)return 'push';
  return ctl==='free'?'free':'push'}
-function show(){label();hush();menu.style.display='block';cursor();if(ctl==='free'){pick(0);sel=-1;bt[0].className='';hint();var i=under();if(i>=0)pick(i)}else pick(0);fitMenu()}
+function show(){setTimeout(press,0);label();hush();menu.style.display='block';cursor();if(ctl==='free'){pick(0);sel=-1;bt[0].className='';hint();var i=under();if(i>=0)pick(i)}else pick(0);fitMenu()}
 function push(dx,dy){var d=Date.now(),fresh=d-lastMove>220;if(told2<16){told2++;note('pointer '+dx+','+dy+' after '+Math.min(9999,d-lastMove)+'ms')}
  lastMove=d;if(fresh){ax=ay=0;spent=false}ax+=dx;ay+=dy;if(spent)return;
  // The first movement of a push is one step; holding the button repeats.
  var far=Math.max(Math.abs(ax),Math.abs(ay));if(!fresh&&(far<PW/32||d-lastStep<300))return;
  var side=Math.abs(ax)>=Math.abs(ay),fwd=side?ax>0:ay>0;ax=ay=0;lastStep=d;
- if(SEAT)return seatMove(side,fwd);
+ if(SEAT)return;
  if(listOn()&&!shown()){if(!side)macPick(msel+(fwd?1:-1));else if(!choosing){show();spent=true}return}
  if(!shown()){show();spent=true}
  else move(side,fwd)}
@@ -1703,19 +1716,19 @@ document.addEventListener('mousemove',function(e){var far=Math.abs(e.clientX-mx)
  if(!twin)return push(dx,dy);
  if(!pend)pend=setTimeout(function(){pend=0;twin=false;push(dx,dy)},130)});      // no key came along: the TV has changed its mode
 document.addEventListener('touchstart',function(e){var p=e.touches&&e.touches[0];if(!p||LOOK.ctl===1)return;mx=p.clientX;my=p.clientY;keyAt=Date.now();setCtl('free')});
-function choose(i){if(!custom&&i===6)return leave();
- if(custom){var o=opts[i];if(o.k==='done'){customize(false);return pick(3)}
+function again(){if(off){hi(function(o){if(o&&o.live&&off)back()});return hide()}state0='lost';if(way>=ways.length)way=0;if(mode==='auto')autoStart();else if(simple){simple=false;pictures('reconnect')}else video();hide()}
+function choose(i){if(!custom&&i===4)return leave();
+ if(custom){var o=opts[i];if(o.k==='done')return up();if(o.k==='go')return openPage(o.go);if(o.k==='again'){customize(false);return again()}if(o.k==='ver')return stay();
   if(o.k==='reset'){LOOK={accent:0,size:0,pos:0,glass:0,clock:1,anim:1,dev:0,ctl:0,tell:0};sync=0;keep();values();return stay()}
-  if(o.k==='seat')return seatOpen();if(o.k==='macs')return macChoose();if(o.k==='app'){sel=i;return appGo()}
+  if(o.k==='macs')return macChoose();if(o.k==='app'){sel=i;return appGo()}
   sel=i;return change(1)}
  if(i===0&&!armed){full();return hide()}armed=true;note('menu: '+bt[i].querySelector('span').textContent+' '+bt[i].lastChild.textContent);
  if(i===0)setFull(!isFull());
  if(i===1)setSound(!soundOn);
  if(i===2){setMode(mode==='auto'?'quick':mode==='quick'?'smooth':canAuto?'auto':'quick');label();return pick(2)}
- if(i===3){customize(true);return pick(0)}
- if(i===4){if(off){hi(function(o){if(o&&o.live&&off)back()});return hide()}state0='lost';if(way>=ways.length)way=0;if(mode==='auto')autoStart();else if(simple){simple=false;pictures('reconnect')}else video()}
+ if(i===3){return customize(true)}
  if(i===1){label();pick(1)}else hide()}
-document.addEventListener('click',function(e){var now=Date.now();if(now-okAt<400)return;clickAt=now;if(SEAT){lastMove=now;return seatClick(e)}if(listOn()&&!shown()){lastMove=now;return macClick(e)}
+document.addEventListener('click',function(e){var now=Date.now();if(now-okAt<400)return;clickAt=now;if(SEAT)return;if(listOn()&&!shown()){lastMove=now;return macClick(e)}
  if(ctl!=='free'&&shown()){lastMove=now;spent=true;return choose(sel<0?0:sel)}
  if(shown()){var set=custom?rw:bt;for(var i=0;i<set.length;i++)if(set[i].contains(e.target)){
    // On a line with a value, the left arrow goes back.
@@ -1726,11 +1739,11 @@ document.addEventListener('keydown',function(e){var k=e.keyCode,arrow=k>=37&&k<=
  if(noted<12&&!arrow&&!ok){noted++;note('key '+k)}       // helps to learn what this remote sends
  var now=Date.now();if(ok){if(now-clickAt<400)return e.preventDefault();okAt=now}
  if(arrow){clearTimeout(pend);pend=0;keyAt=now;if(!twin&&ctl==='push'&&now-lastStep<150){twin=true;setCtl('keys');return e.preventDefault()}setCtl('keys')}
- if(SEAT){if(arrow)seatMove(k===37||k===39,k>38);else if(ok)seatNext();else if(back)seatClose();return e.preventDefault()}
+ if(SEAT){if(back)seatEnd();return e.preventDefault()}
  if(listOn()&&!shown()&&(ok||arrow||back&&choosing)){if(ok)macGo();else if(back)macClose();else if(k===38||k===40)macPick(msel+(k===40?1:-1));else if(!choosing)show();return e.preventDefault()}
- if(shown()){if(sel<0)sel=0;if(arrow){if(custom)move(k===37||k===39,k>38);else pick(sel+(k>38?1:-1))}else if(ok)choose(sel);else if(back){if(custom){customize(false);pick(3)}else hide()}else used=false}
+ if(shown()){if(sel<0)sel=0;if(arrow){move(k===37||k===39,k>38)}else if(ok)choose(sel);else if(back){if(custom)up();else hide()}else used=false}
  else if(ok&&!armed)full();else if(ok||arrow)show();else if(k===48||k===96)setMode('quick');
- else if(back){used=isFull();setFull(false);show();pick(6)}     // the way out: full screen first, and Exit is ready to press
+ else if(back){used=isFull();setFull(false);show();pick(4)}     // the way out: full screen first, and Exit is ready to press
  else used=false;
  if(used)e.preventDefault()});
 icon('tv');setInterval(function(){if(shown()){label();fitMenu()}},10000);

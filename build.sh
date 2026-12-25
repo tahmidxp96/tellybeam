@@ -7,6 +7,8 @@ cd "$(dirname "$0")"
 APP=TellyBeam.app; ARCHS=$(uname -m)
 if [ "$1" = "--release" ]; then ARCHS="arm64 x86_64"; rm -rf dist; mkdir -p dist; APP=dist/TellyBeam.app; fi
 python3 tests/page.py
+# A browser that saved the old style must not use it with a new page.
+CSS=$(shasum docs/style.css | cut -c1-8); sed -i '' -E "s/style\.css(\?v=[0-9a-f]*)?\"/style.css?v=$CSS\"/" docs/*.html
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Info.plist "$APP/Contents/Info.plist"
 rm -f "$APP"/Contents/Resources/*.icns; cp AppIcon.icns "$APP/Contents/Resources/TellyBeamIcon.icns"
