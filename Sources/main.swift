@@ -41,7 +41,9 @@ func miracastEndpoint(_ host: String) -> NWEndpoint { .hostPort(host: NWEndpoint
     @Published var pageURL = ""
     @Published var code = ""
     @Published var viewer = ""
-    @Published var others = false { didSet { if others { scan() } } }
+    /// The window shows one short page at a time, so that it always fits above the Dock.
+    enum Pane { case main, angle, devices, another, others }
+    @Published var pane = Pane.main { didSet { if pane == .others, oldValue != .others { scan() } } }
     @Published var sound = true
     @Published var quietMac = UserDefaults.standard.object(forKey: "quietMac") as? Bool ?? true {
         didSet { UserDefaults.standard.set(quietMac, forKey: "quietMac"); updateMute() }
@@ -66,9 +68,8 @@ func miracastEndpoint(_ host: String) -> NWEndpoint { .hostPort(host: NWEndpoint
     @Published var angle = ViewingAngle.saved {
         didSet { guard angle != oldValue else { return }; ViewingAngle.saved = angle; (session as? BrowserSession)?.setAngle(angle) }
     }
-    @Published var angleOpen = false
-    @Published var devicesOpen = false
-    @Published var anotherOpen = false
+    /// A newer version of TellyBeam, or empty. The TV shows it once.
+    @Published var newVersion = "" { didSet { (session as? BrowserSession)?.setNew(newVersion) } }
     @Published var angleWork = ""
     @Published var angleNote = ""
     /// The comparison on the TV, while it runs.
@@ -161,7 +162,7 @@ func miracastEndpoint(_ host: String) -> NWEndpoint { .hostPort(host: NWEndpoint
 
     private func run(_ name: String, _ resolve: @escaping () async throws -> Target) {
         guard state == .idle else { return }
-        state = .connecting(name); message = ""
+        state = .connecting(name); message = ""; pane = .main
         var s = StreamSettings()
         s.audio = sound; s.displayID = display; s.pageCode = pageCode; s.angle = angle
         job = Task {
@@ -182,6 +183,7 @@ func miracastEndpoint(_ host: String) -> NWEndpoint { .hostPort(host: NWEndpoint
                 session = ses
                 viewer = ""; askedMode = nil
                 angleWork = ""; match = nil; angleNote = ""
+                (ses as? BrowserSession)?.setNew(newVersion)
                 (ses as? BrowserSession)?.onCompareEnd = { Task { @MainActor in self.match = nil } }
                 (ses as? BrowserSession)?.onAngleWork = { t in Task { @MainActor in self.angleWork = t } }
                 (ses as? BrowserSession)?.onStatus = { t in Task { @MainActor in self.viewer = t; self.updateMute() } }
@@ -244,6 +246,21 @@ func miracastEndpoint(_ host: String) -> NWEndpoint { .hostPort(host: NWEndpoint
     }
 }
 
+/// The menu bar icon, with a dot when there is a new version. It stays one color, so that macOS can fit it to any menu bar.
+@MainActor func menuBarIcon(_ name: String, dot: Bool, _ text: String) -> NSImage? {
+    guard let tv = NSImage(systemSymbolName: name, accessibilityDescription: text), dot else { return NSImage(systemSymbolName: name, accessibilityDescription: text) }
+    let size = NSSize(width: tv.size.width + 3, height: tv.size.height + 3)
+    let i = NSImage(size: size, flipped: false) { _ in
+        tv.draw(in: NSRect(origin: .zero, size: tv.size))
+        let r = NSRect(x: size.width - 7, y: size.height - 7, width: 7, height: 7)
+        NSGraphicsContext.current?.compositingOperation = .clear; NSBezierPath(ovalIn: r.insetBy(dx: -1.5, dy: -1.5)).fill()
+        NSGraphicsContext.current?.compositingOperation = .sourceOver; NSColor.black.setFill(); NSBezierPath(ovalIn: r).fill()
+        return true
+    }
+    i.isTemplate = true; i.accessibilityDescription = text
+    return i
+}
+
 private extension String { var capitalizedFirst: String { prefix(1).uppercased() + dropFirst() } }
 
 struct ContentView: View {
@@ -251,33 +268,89 @@ struct ContentView: View {
     @ObservedObject var up: Updater
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             if !m.message.isEmpty { problem }
-            if let u = up.found, m.state == .idle {
-                card {
-                    HStack {
-                        Label("TellyBeam \(u.version) is available", systemImage: "arrow.down.circle.fill")
-                        Spacer()
-                        Button("Get It…") { up.openPage() }.help("Opens the download page on GitHub")
-                    }
-                }
+            ForEach(m.asks) { asking($0) }      // on every page
+            switch m.pane {
+            case .main: front
+            case .angle: sub("Viewing Angle") { angle }
+            case .devices: sub(m.state == .idle ? "Trusted Devices" : "Devices") { devices }
+            case .another: sub("Connect Another TV") { Text("Open this address in the other TV's web browser.").foregroundStyle(.secondary); address(false) }
+            case .others: sub("Other Ways to Cast") { direct }
             }
-            switch m.state {
-            case .idle: picker
-            case .connecting(let n): status("Starting \(n)…", m.extend ? "Adding the second screen. This Mac may flicker briefly." : "If macOS asks what to share, choose your entire screen.", busy: true)
-            case .casting(let n):
-                if m.pageURL.isEmpty { status("Casting to \(n)", "This Mac stays awake while casting.", busy: false) } else { page }
-            }
-            footer
         }
         .padding(20)
         .frame(width: 420, alignment: .leading)
-        .frame(minHeight: 360, alignment: .top)
+        .frame(minHeight: 300, alignment: .top)
+    }
+
+    @ViewBuilder private var front: some View {
+        if let u = up.found {
+            card {
+                HStack {
+                    Label("TellyBeam \(u.version) is available", systemImage: "arrow.down.circle.fill")
+                    Spacer()
+                    Button("Get It…") { up.openPage() }.help("Opens the download page on GitHub")
+                }
+            }
+        }
+        switch m.state {
+        case .idle: picker
+        case .connecting(let n): status("Starting \(n)…", m.extend ? "Adding the second screen. This Mac may flicker briefly." : "If macOS asks what to share, choose your entire screen.", busy: true)
+        case .casting(let n):
+            if m.pageURL.isEmpty { status("Casting to \(n)", "This Mac stays awake while casting.", busy: false) } else { page }
+        }
+        footer
+    }
+
+    /// A page behind the main one, with the way back on top.
+    private func sub<V: View>(_ title: String, @ViewBuilder _ content: () -> V) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ZStack {
+                Text(title).font(.headline).frame(maxWidth: .infinity)
+                Button { m.match = nil; m.pane = .main } label: { Label("Back", systemImage: "chevron.left") }
+                    .keyboardShortcut(m.match == nil ? .cancelAction : nil).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            content()
+        }
+    }
+
+    /// A row that leads to such a page.
+    private func leads(_ title: String, _ value: String, _ to: Model.Pane) -> some View {
+        Button { m.pane = to } label: {
+            HStack {
+                Text(title); Spacer()
+                Text(value).foregroundStyle(.secondary)
+                Image(systemName: "chevron.right").font(.callout.weight(.semibold)).foregroundStyle(.tertiary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// The switch stays in sight once there is something to switch off.
+    private var angleRow: some View {
+        HStack(spacing: 10) {
+            Button { m.pane = .angle } label: {
+                HStack(spacing: 8) { Text("Viewing Angle"); experimental; Spacer(); if !m.angle.tuned { Text("Set Up").foregroundStyle(.secondary) } }.contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if m.angle.tuned { Toggle("Viewing Angle", isOn: $m.angle.on).toggleStyle(.switch).controlSize(.small).labelsHidden() }
+            Button { m.pane = .angle } label: { Image(systemName: "chevron.right").font(.callout.weight(.semibold)).foregroundStyle(.tertiary).contentShape(Rectangle()) }
+                .buttonStyle(.plain).accessibilityLabel("Viewing Angle settings")
+        }
+    }
+
+    /// Long lists scroll instead of making the window longer.
+    @ViewBuilder private var devices: some View {
+        let idle = m.state == .idle, n = idle ? m.devices.count : m.guests.count
+        if n == 0 { Text("No devices yet. A TV appears here after you allow it.").foregroundStyle(.secondary) }
+        else if n > 7 { ScrollView { if idle { trusted } else { guests } }.frame(height: 400) }
+        else if idle { trusted } else { guests }
     }
 
     /// Quiet, and always in the same place.
     private var footer: some View {
-        Text((m.pageURL.isEmpty ? "" : "You can close this window. TellyBeam stays in the menu bar.\n") + "Version \(appVersion)")
+        Text((m.pageURL.isEmpty ? "" : "Stays in the menu bar if you close this window. ") + "Version \(appVersion)")
             .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: .infinity)
     }
 
@@ -294,17 +367,10 @@ struct ContentView: View {
     }
 
     private var picker: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 52, height: 52).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("TellyBeam").font(.system(.title2, design: .rounded).weight(.bold))
-                    Text("This Mac on your TV, no cable").foregroundStyle(.secondary)
-                }
-            }
-            HStack(spacing: 12) {
-                ModeCard(title: "Copy", detail: "The TV shows this Mac's screen", second: false, on: !m.extend) { m.extend = false }
-                ModeCard(title: "Second Screen", detail: "The TV is extra space for windows", second: true, on: m.extend) { m.extend = true }
+                ModeCard(title: "Copy", detail: "Same as this Mac", second: false, on: !m.extend) { m.extend = false }
+                ModeCard(title: "Second Screen", detail: "Extra space for windows", second: true, on: m.extend) { m.extend = true }
             }
             card {
                 if m.displays.count > 1 && !m.extend {
@@ -321,11 +387,13 @@ struct ContentView: View {
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if m.angle.tuned { angle }
             Button { m.cast(.browser) } label: { Text("Start Casting").fontWeight(.semibold).frame(maxWidth: .infinity) }
                 .controlSize(.extraLarge).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-            if !m.devices.isEmpty { DisclosureGroup("Trusted Devices", isExpanded: $m.devicesOpen) { trusted.padding(.top, 8) } }
-            DisclosureGroup("Other Ways to Cast", isExpanded: $m.others) { direct.padding(.top, 8) }
+            card {
+                if m.angle.tuned { angleRow; Divider() }
+                if !m.devices.isEmpty { leads("Trusted Devices", "\(m.devices.count)", .devices); Divider() }
+                leads("Other Ways to Cast", "", .others)
+            }
         }
     }
 
@@ -371,9 +439,8 @@ struct ContentView: View {
 
     private var guests: some View {
         card {
-            Text("Devices").font(.headline)
             ForEach(m.guests) { g in
-                Divider()
+                if g.id != m.guests.first?.id { Divider() }
                 HStack(spacing: 10) {
                     Image(systemName: g.connected ? "checkmark.circle.fill" : g.cut ? "nosign" : "circle").foregroundStyle(g.connected ? AnyShapeStyle(.green) : AnyShapeStyle(.secondary)).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 1) {
@@ -410,7 +477,7 @@ struct ContentView: View {
                                 Image(systemName: "tv").font(.title3)
                                 VStack(alignment: .leading) {
                                     Text(t.name)
-                                    Text(t.unsafe ? "Makes this TV restart. Use Start Casting above instead." : t.detail).font(.caption).foregroundStyle(.secondary)
+                                    Text(t.unsafe ? "Makes this TV restart. Use Start Casting instead." : t.detail).font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
                             }
@@ -438,8 +505,7 @@ struct ContentView: View {
 
     private var page: some View {
         let on = !m.viewer.isEmpty
-        return VStack(alignment: .leading, spacing: 18) {
-            ForEach(m.asks) { asking($0) }
+        return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
                 Image(systemName: on ? "tv.fill" : "tv").font(.title2).foregroundStyle(on ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary))
                     .frame(width: 52, height: 52)
@@ -465,15 +531,22 @@ struct ContentView: View {
                 Text("Open this address in the TV's web browser. " + (m.code.isEmpty ? "The first time, click Allow here." : "The first time, type the code on the TV or click Allow here.") + "").fixedSize(horizontal: false, vertical: true)
             }
             if !on { address(on) }
-            VStack(alignment: .leading, spacing: 8) {
-                tip("av.remote", "Press OK on the remote for sound and full screen. Then any arrow opens the menu.")
-                if m.extend { tip("macwindow.on.rectangle", "Drag windows past the right edge of this Mac's screen.") }
-                if !m.sound { tip("speaker.slash", "Sound stays on this Mac. To play it on the TV, stop casting and turn it on.") }
+            if !on || m.extend || !m.sound {
+                VStack(alignment: .leading, spacing: 8) {
+                    if !on { tip("av.remote", "Then press OK on the remote for sound and full screen.") }
+                    if m.extend { tip("macwindow.on.rectangle", "Drag windows past the right edge of this Mac's screen.") }
+                    if !m.sound { tip("speaker.slash", "Sound stays on this Mac. To play it on the TV, stop casting and turn it on.") }
+                }
             }
-            if !m.guests.isEmpty { guests }
-            if m.sound { card { row("Mute this Mac while casting", $m.quietMac) } }
-            if on { DisclosureGroup("Connect Another TV", isExpanded: $m.anotherOpen) { address(on).padding(.top, 8) } }
-            if on || m.angle.tuned { angle }
+            let here = m.guests.filter(\.connected).count
+            if m.sound || on || !m.guests.isEmpty || m.angle.tuned {
+                card {
+                    if m.sound { row("Mute this Mac while casting", $m.quietMac) }
+                    if !m.guests.isEmpty { if m.sound { Divider() }; leads("Devices", here == 0 ? "\(m.guests.count)" : "\(here) connected", .devices) }
+                    if on { if m.sound || !m.guests.isEmpty { Divider() }; leads("Connect Another TV", "", .another) }
+                    if on || m.angle.tuned { if m.sound || on || !m.guests.isEmpty { Divider() }; angleRow }
+                }
+            }
             Button { Task { await m.stop() } } label: { Text("Stop Casting").frame(maxWidth: .infinity) }.controlSize(.extraLarge)
         }
     }
@@ -512,18 +585,12 @@ struct ContentView: View {
 
     private var angle: some View {
         card {
-            // The switch is always in sight once there is something to switch off.
             HStack(spacing: 8) {
-                Text("Viewing Angle"); experimental; Spacer()
+                Text(!m.angle.tuned ? "Not in use" : m.angle.on ? "On, for your seat" : "Off, original picture"); experimental; Spacer()
                 if m.angle.tuned { Toggle("Viewing Angle", isOn: $m.angle.on).toggleStyle(.switch).controlSize(.small).labelsHidden() }
             }
-            HStack(alignment: .firstTextBaseline) {
-                Text(!m.angle.tuned ? "Not in use." : m.angle.on ? "On. The picture is changed for your seat." : "Off. The TV shows the original picture.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Spacer()
-                if m.match == nil { Button(m.angleOpen ? "Done" : m.angle.tuned ? "Adjust" : "Set Up") { m.angleOpen.toggle() }.controlSize(.small) }
-            }
-            if let match = m.match { Divider(); compare(match) } else if m.angleOpen { Divider(); seat }
+            Divider()
+            if let match = m.match { compare(match) } else { seat }
         }
     }
 
@@ -538,7 +605,10 @@ struct ContentView: View {
                 .labelsHidden().disabled(!m.angle.on)
         }
         if !m.angleNote.isEmpty { Text(m.angleNote).fixedSize(horizontal: false, vertical: true) }
-        Button(m.angle.tuned ? "Compare Again" : "Compare on the TV") { m.startMatch() }.disabled(m.viewer.isEmpty)
+        HStack {
+            Button(m.angle.tuned ? "Compare Again" : "Compare on the TV") { m.startMatch() }.disabled(m.viewer.isEmpty)
+            if m.viewer.isEmpty { Text("Needs a connected TV").font(.callout).foregroundStyle(.secondary) }
+        }
     }
 
     private func choice(_ title: String, _ value: Binding<Int>, _ names: [String]) -> some View {
@@ -595,12 +665,12 @@ private struct ModeCard: View {
     let title: String, detail: String, second: Bool, on: Bool, pick: () -> Void
     var body: some View {
         Button(action: pick) {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack(alignment: .bottom, spacing: 8) {
                     screen(48, 31, [CGRect(x: 6, y: 6, width: 20, height: 13)])
                     screen(76, 45, second ? [CGRect(x: 10, y: 9, width: 34, height: 24)] : [CGRect(x: 9, y: 9, width: 32, height: 19)], tv: true)
                 }
-                .frame(maxWidth: .infinity).padding(.top, 6).padding(.bottom, 4)
+                .frame(maxWidth: .infinity).padding(.top, 2)
                 HStack { Text(title).font(.headline); Spacer(); Image(systemName: on ? "checkmark.circle.fill" : "circle").foregroundStyle(on ? AnyShapeStyle(.tint) : AnyShapeStyle(.tertiary)) }
                 Text(detail).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
             }
@@ -647,14 +717,17 @@ private struct ModeCard: View {
         window.contentViewController = host
         window.center()
         window.setFrameAutosaveName("main")
+        // A page that is longer than the last one must not slide under the Dock.
+        NotificationCenter.default.publisher(for: NSWindow.didResizeNotification, object: window).receive(on: RunLoop.main).sink { [weak self] _ in MainActor.assumeIsolated { self?.keepInSight() } }.store(in: &watching)
 
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let menu = NSMenu(); menu.delegate = self
         item.menu = menu
-        model.$viewer.combineLatest(model.$state).receive(on: RunLoop.main).sink { [weak self] viewer, state in
+        model.$viewer.combineLatest(model.$state, model.$newVersion).receive(on: RunLoop.main).sink { [weak self] viewer, state, new in
             MainActor.assumeIsolated {
-                let text = state == .idle ? "TellyBeam, not casting" : viewer.isEmpty ? "TellyBeam, waiting for the TV" : "TellyBeam, on the TV"
-                self?.item.button?.image = NSImage(systemSymbolName: viewer.isEmpty ? "tv" : "tv.fill", accessibilityDescription: text)
+                let text = (state == .idle ? "TellyBeam, not casting" : viewer.isEmpty ? "TellyBeam, waiting for the TV" : "TellyBeam, on the TV") + (new.isEmpty ? "" : ". Version \(new) is available")
+                self?.item.button?.image = menuBarIcon(viewer.isEmpty ? "tv" : "tv.fill", dot: !new.isEmpty, text)
+                NSApp.dockTile.badgeLabel = new.isEmpty ? nil : "1"
                 self?.item.button?.toolTip = text
             }
         }.store(in: &watching)
@@ -807,7 +880,7 @@ private struct ModeCard: View {
     @objc func toggleQuiet(_ s: Any?) { model.quietMac.toggle() }
     @objc func toggleCode(_ s: Any?) { model.pageCode.toggle() }
     @objc func toggleAngle(_ s: Any?) { model.angle.on.toggle() }
-    @objc func matchSeat(_ s: Any?) { model.angleOpen = true; model.startMatch(); showWindow(nil) }
+    @objc func matchSeat(_ s: Any?) { model.pane = .angle; model.startMatch(); showWindow(nil) }
     private func tag(_ s: Any?) -> String { (s as? NSMenuItem)?.representedObject as? String ?? "" }
     @objc func pickMode(_ s: Any?) { model.setPictureMode(tag(s)) }
     @objc func pickScreen(_ s: Any?) { if let d = CGDirectDisplayID(tag(s)) { model.display = d } }
@@ -823,7 +896,11 @@ private struct ModeCard: View {
     @objc func cutDevice(_ s: Any?) { model.cut(tag(s)) }
     @objc func stopCast(_ s: Any?) { Task { await model.stop() } }
     @objc func copyAddress(_ s: Any?) { model.copyAddress() }
-    @objc func showWindow(_ s: Any?) { window.makeKeyAndOrderFront(nil); NSApp.activate() }
+    private func keepInSight() {
+        guard let room = window.screen?.visibleFrame, window.frame.minY < room.minY else { return }
+        window.setFrameOrigin(NSPoint(x: window.frame.minX, y: min(room.minY, room.maxY - window.frame.height)))
+    }
+    @objc func showWindow(_ s: Any?) { keepInSight(); window.makeKeyAndOrderFront(nil); NSApp.activate() }
 
     func applicationShouldHandleReopen(_ a: NSApplication, hasVisibleWindows: Bool) -> Bool { if !hasVisibleWindows { showWindow(nil) }; return true }
     func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { model.state == .idle }
@@ -871,6 +948,7 @@ func commandLine(_ args: [String]) async -> Int32 {
         web?.onAsks = { [weak web] l in for a in l { logLine("ASK \(a.name)"); if let w = value("--answer") { Task { try await Task.sleep(nanoseconds: w == "late" ? 5_000_000_000 : 0); web?.answer(a.id, allow: w != "no", forGood: w != "once") } } } }
         web?.onGuests = { g in logLine("GUESTS " + g.map { "\($0.name)=\($0.connected ? "on" : $0.cut ? "cut" : "off")\($0.once ? " once" : "")" }.joined(separator: ", "));
             for (flag, act) in [("--cut", web?.cut), ("--forget", web?.forget)] { if let t = value(flag).flatMap(Double.init), let d = g.first(where: \.connected), once.insert(flag).inserted { Task { try await Task.sleep(nanoseconds: UInt64(t * 1e9)); act?(d.id) } } } }
+        web?.setNew(value("--new") ?? "")      // test: a newer version is out
         ses.onEnded = { logLine("Ended: \($0)"); exit(3) }
         do { try await ses.start() } catch { await ses.stop(); throw error }
         logLine("CASTING to \(target.name) \((ses as? BrowserSession)?.url ?? "") code \((ses as? BrowserSession)?.shownCode ?? "")")
@@ -906,9 +984,9 @@ func commandLine(_ args: [String]) async -> Int32 {
     if let u = Bundle.main.url(forResource: "TellyBeamIcon", withExtension: "icns"), let i = NSImage(contentsOf: u) { NSApp.applicationIconImage = i }
     let kept = UserDefaults.standard.object(forKey: "extend"), angle = UserDefaults.standard.object(forKey: "seat")
     defer { UserDefaults.standard.set(kept, forKey: "extend"); UserDefaults.standard.set(angle, forKey: "seat") }     // pictures must not change the person's choice
-    func shot(_ name: String, dark: Bool, _ set: (Model) -> Void) {
+    func shot(_ name: String, dark: Bool, new: String? = nil, _ set: (Model) -> Void) {
     let m = Model(); m.devices = []; set(m)
-        let host = NSHostingView(rootView: ContentView(m: m, up: Updater(m)).background(Color(nsColor: .windowBackgroundColor)).environment(\.controlActiveState, .key))
+        let host = NSHostingView(rootView: ContentView(m: m, up: Updater(m, pretend: new.map { .init(version: $0, page: Update.feed) })).background(Color(nsColor: .windowBackgroundColor)).environment(\.controlActiveState, .key))
         let w = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: [.titled], backing: .buffered, defer: false)
         w.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         w.contentView = host
@@ -919,21 +997,35 @@ func commandLine(_ args: [String]) async -> Int32 {
         try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(folder)/\(name).png"))
     }
     shot("1-start", dark: false) { _ in }
+    shot("16-update-idle", dark: false, new: "9.9") { _ in }
+    shot("17-update-casting", dark: true, new: "9.9") { $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind" }
+    for (n, name) in ["tv", "tv.fill"].enumerated() {
+        guard let i = menuBarIcon(name, dot: true, "") else { continue }
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(i.size.width * 8), pixelsHigh: Int(i.size.height * 8), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        rep.size = i.size; NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep); i.draw(in: NSRect(origin: .zero, size: i.size)); NSGraphicsContext.current = nil
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(folder)/18-menubar-\(n).png"))
+    }
     shot("2-waiting", dark: true) { $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821" }
     shot("3-on-tv", dark: false) { $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.extend = true; $0.viewer = "TV connected. Quick mode: about 0.05 s behind, 30 updates a second." }
     shot("5-smooth", dark: true) { $0.extend = false; $0.sound = false; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Smooth video: 1.2 s behind, plus the TV's own delay." }
     shot("6-auto", dark: false) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind, 30 updates a second." }
-    shot("7-angle", dark: false) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"; $0.angleOpen = true; $0.angle = ViewingAngle(on: true, tuned: true, level: 0.6, side: -1); $0.angleWork = "This Mac does this work." }
-    shot("14-angle-idle", dark: false) { $0.angleOpen = false; $0.angle = ViewingAngle(on: true, tuned: true, level: 0.2, side: -1) }
-    shot("15-angle-closed", dark: true) { $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"; $0.angleOpen = false; $0.angle = ViewingAngle(on: false, tuned: true, level: 0.2, side: -1) }
-    shot("8-angle-new", dark: true) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"; $0.angleOpen = true; $0.angle = ViewingAngle() }
-    shot("12-compare", dark: false) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"; $0.angleOpen = true; $0.angle = ViewingAngle(); $0.startMatch() }
-    shot("13-compare-last", dark: true) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"; $0.angleOpen = true; $0.angle = ViewingAngle(); $0.startMatch(); while $0.match?.last == false { $0.pick($0.match!.pictures[0] > $0.match!.pictures[1] ? 1 : 2) } }
+    shot("7-angle", dark: false) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"; $0.pane = .angle; $0.angle = ViewingAngle(on: true, tuned: true, level: 0.6, side: -1); $0.angleWork = "This Mac does this work." }
+    shot("14-angle-idle", dark: false) {  $0.angle = ViewingAngle(on: true, tuned: true, level: 0.2, side: -1) }
+    shot("15-angle-closed", dark: true) { $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind";  $0.angle = ViewingAngle(on: false, tuned: true, level: 0.2, side: -1) }
+    shot("8-angle-new", dark: true) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"; $0.pane = .angle; $0.angle = ViewingAngle() }
+    shot("12-compare", dark: false) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"; $0.pane = .angle; $0.angle = ViewingAngle(); $0.startMatch() }
+    shot("13-compare-last", dark: true) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"; $0.pane = .angle; $0.angle = ViewingAngle(); $0.startMatch(); while $0.match?.last == false { $0.pick($0.match!.pictures[0] > $0.match!.pictures[1] ? 1 : 2) } }
     let tv = BrowserSession.Guest(id: "1", name: "Sony BRAVIA 4K GB", ip: "192.168.0.20", connected: true, cut: false, once: false)
     shot("9-asks", dark: false) { $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.asks = [Ask(id: "a", name: "Sony BRAVIA 4K GB", ip: "192.168.0.20", at: 0)] }
-    shot("10-devices", dark: true) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"
+    shot("10-devices", dark: true) { $0.pane = .devices; $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"
         $0.guests = [tv, .init(id: "2", name: "Android, tx90pro", ip: "192.168.0.21", connected: false, cut: true, once: false), .init(id: "3", name: "iPad", ip: "192.168.0.22", connected: false, cut: false, once: true)] }
-    shot("11-trusted", dark: false) { $0.devicesOpen = true; $0.devices = [Device(id: "1", name: "Sony BRAVIA 4K GB", print: "", added: Date(), seen: Date(timeIntervalSinceNow: -7200), ip: ""), Device(id: "2", name: "Android, tx90pro", print: "", added: Date(), seen: Date(timeIntervalSinceNow: -400000), ip: "")] }
+    let two = [Device(id: "1", name: "Sony BRAVIA 4K GB", print: "", added: Date(), seen: Date(timeIntervalSinceNow: -7200), ip: ""), Device(id: "2", name: "Android, tx90pro", print: "", added: Date(), seen: Date(timeIntervalSinceNow: -400000), ip: "")]
+    // The longest pages, to see that they fit.
+    shot("19-longest-idle", dark: true, new: "9.9") { $0.extend = true; $0.pageCode = false; $0.devices = two; $0.angle = ViewingAngle(on: true, tuned: true, level: 0.2, side: -1) }
+    shot("20-others", dark: true) { $0.pane = .others }
+    shot("21-another", dark: false) { $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode."; $0.pane = .another }
+    shot("22-many", dark: false) { m in m.devices = (0..<14).map { Device(id: "\($0)", name: "TV \($0)", print: "", added: Date(), seen: Date(timeIntervalSinceNow: -7200), ip: "") }; m.pane = .devices }
+    shot("11-trusted", dark: false) { $0.pane = .devices; $0.devices = [Device(id: "1", name: "Sony BRAVIA 4K GB", print: "", added: Date(), seen: Date(timeIntervalSinceNow: -7200), ip: ""), Device(id: "2", name: "Android, tx90pro", print: "", added: Date(), seen: Date(timeIntervalSinceNow: -400000), ip: "")] }
     shot("4-problem", dark: true) { $0.message = "A second screen needs Screen Recording permission. Turn on TellyBeam in System Settings > Privacy & Security > Screen & System Audio Recording, then reopen the app." }
 }
 

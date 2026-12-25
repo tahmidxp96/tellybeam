@@ -31,44 +31,80 @@ struct Quality: Equatable {
     var text: String { "\(height)p, \(fps) pictures a second, at up to \(String(format: "%g", Double(bitrate) / 1e6)) Mbps" }
 }
 
-/// What one viewer's own reports say about its connection and its player.
+/// What one viewer's own reports say about its connection and its player, and the best picture that both can take.
+/// Smooth video always aims for the top of the ladder: a step is only left out while there is a measured reason for it.
 struct Health {
     enum Limit { case none, network, player, stalled }
     private(set) var level = 1, picture = 1
     private(set) var kbps = 0.0, limit = Limit.none, quick = false
     private(set) var seen = Date.distantPast
     var load = 0.0          // share of the time the connection is busy with the video
-    private var shortAt = Date.distantPast
-    private var waits = 0, rough = 0, goodSince: Date?, raised = Date.distantPast, lowered = Date.distantPast, holdoff = 60.0
 
-    /// A report from smooth video, every 10 s.
+    // Smooth video.
+    private struct Block { var until: Date, wait: Double, kbps: Double, player: Bool }
+    private var speeds: [Double] = [], blocks: [Int: Block] = [:]
+    private var waits = 0, rough = 0, cleanSince: Date?, raised = Date.distantPast, lowered = Date.distantPast
+    private var strikes: [Date] = []
+    // Quick pictures climb on their own: trouble there says nothing about the video.
+    private var goodSince: Date?, pictureRaised = Date.distantPast, holdoff = 60.0, shortAt = Date.distantPast
+
+    private func need(_ l: Int) -> Double { Double(Quality.ladder[l].bitrate) / 1000 }
+    /// The slower of the last two measurements, so that one lucky moment does not count.
+    private var sure: Double { speeds.min() ?? 0 }
+    /// Whether the connection could be the reason for trouble. An unmeasured one could.
+    private var weak: Bool { load >= 0.5 || (kbps > 0 ? min(kbps, sure) < need(level) * 3 : load == 0) }
+
+    /// A report from smooth video, every 10 s. `dropped` is the share of pictures lost since the last one.
     mutating func smooth(kbps k: Double, waits w: Int, dropped: Double, now: Date = Date()) {
         seen = now; quick = false
         if limit == .stalled { limit = .none }      // it plays again
-        if k > 0 { kbps = k }
+        let before = speeds.last
+        if k > 0 { kbps = k; speeds = speeds.suffix(1) + [k] }
         let new = w >= waits ? w - waits : w
         waits = w
         rough = new > 0 ? rough + new : 0
-        let need = Double(Quality.ladder[level].bitrate) / 1000
-        if kbps > 0, kbps < need * 1.5 { lower(.network, now) }
+        // One slow piece can be chance; two reports in a row, or less than the video needs, are not.
+        if k > 0, k < need(level) || (k < need(level) * 1.5 && (before ?? k) < need(level) * 1.5) { lower(.network, now) }
         else if dropped > 0.1 { lower(.player, now) }
-        else if rough >= 2 { lower(kbps > need * 4 ? .player : .network, now) }
-        else if new == 0 {
-            let up = level > 0 && load < 0.5 && (kbps == 0 ? level > 1 : kbps >= Double(Quality.ladder[level - 1].bitrate) / 1000 * 2.5)
-            if steady(now, up) { level -= 1 }
+        else if rough >= 2 { lower(kbps > need(level) * 4 ? .player : .network, now) }
+        else if new > 0 { cleanSince = nil }
+        else {
+            if now.timeIntervalSince(raised) > 300 { blocks[level] = nil }      // it held: forget the old failures
+            if cleanSince == nil { cleanSince = now }
+            if now.timeIntervalSince(cleanSince!) >= 9, now.timeIntervalSince(max(raised, lowered)) >= 19 {
+                // The connection just got much better: one more report allows one big step instead of two changes.
+                if speeds.count == 2, sure < need(0) * 2, speeds[1] > speeds[0] * 3 { return }
+                climb(now)
+            }
         }
     }
 
-    mutating func fellBehind(now: Date = Date()) {
-        seen = now
-        // Right after a step down, the delay still comes from before it.
-        if now.timeIntervalSince(lowered) > 15 { lower(.network, now) }
+    /// Smooth video is about to start: the one moment when a new size costs nothing.
+    mutating func starting(now: Date = Date()) {
+        waits = 0; rough = 0; cleanSince = nil
+        if sure > 0, now.timeIntervalSince(lowered) >= 19 { climb(now) }
     }
+
+    /// Goes straight to the best step the connection has room for, not one step at a time.
+    private mutating func climb(_ now: Date) {
+        guard level > 0 else { limit = .none; return }
+        guard load < 0.5 else { return }
+        func open(_ l: Int) -> Bool {
+            guard let b = blocks[l] else { return true }
+            return now >= b.until || (!b.player && b.kbps > 0 && sure > b.kbps * 2)      // a connection that got much better need not wait
+        }
+        // Small pieces cannot be timed; then only a nearly idle connection allows the next step.
+        let best = sure > 0 ? (0..<level).first { open($0) && need($0) * 2 <= sure } : load < 0.3 && open(level - 1) ? level - 1 : nil
+        if let best { level = best; raised = now; cleanSince = nil; strikes = [] }
+        if level == 0 { limit = .none }
+    }
+
+    mutating func fellBehind(now: Date = Date()) { seen = now; trouble(now, after: 15) }
     /// Whether the connection has room for the full sound.
     var roomy: Bool { quick ? picture <= 1 : level <= 1 && load < 0.5 }
     /// The pieces of video take nearly as long to arrive as they play.
     mutating func overloaded(kbps k: Double, now: Date = Date()) {
-        seen = now; kbps = k
+        seen = now; kbps = k; speeds = [k]
         if now.timeIntervalSince(lowered) > 8 { lower(.network, now) }
     }
     /// The sound ran out on the TV: make room for it.
@@ -76,10 +112,25 @@ struct Health {
         guard now.timeIntervalSince(shortAt) > 10 else { return }
         shortAt = now
         if quick { if picture < Quality.pictures.count - 1 { picture += 1 }; penalise(now); if picture > 2, limit != .stalled { limit = .network } }
-        else if now.timeIntervalSince(lowered) > 8 { lower(.network, now) }
+        else { trouble(now, after: 8) }
+    }
+    /// Sound gaps and falling behind also come from starting up or changing modes. They lower the picture only if the connection is tight;
+    /// on a fast one it takes several in a minute, and even then the size stays.
+    private mutating func trouble(_ now: Date, after pause: Double) {
+        guard now.timeIntervalSince(lowered) > pause else { return }
+        if weak { return lower(.network, now) }
+        cleanSince = nil
+        strikes = strikes.filter { now.timeIntervalSince($0) < 60 } + [now]
+        if strikes.count >= 4 { strikes = []; if level < Quality.hd720 - 1 { lower(.network, now, to: level + 1) } }
     }
     mutating func gaveUpOnVideo(now: Date = Date()) { seen = now; quick = true; limit = .stalled }
-    mutating func smallScreen(now: Date = Date()) { seen = now; level = max(level, Quality.hd720) }
+/// A page smaller than 1200 pixels cannot show more than 720p.
+    mutating func screen(width: Int, now: Date = Date()) {
+        if width < 1200 {
+            seen = now; level = max(level, Quality.hd720)
+            for l in 0..<Quality.hd720 { blocks[l] = Block(until: .distantFuture, wait: 0, kbps: 0, player: true) }
+        } else { for (l, b) in blocks where b.until == .distantFuture { blocks[l] = nil } }
+    }
 
     /// Quick mode: average time for one picture to reach the viewer and be shown, over about 40 pictures.
     mutating func pictures(seconds t: Double, now: Date = Date()) {
@@ -88,29 +139,36 @@ struct Health {
             if picture < Quality.pictures.count - 1 { picture += 1 }
             penalise(now)
             if limit != .stalled, picture > 2 { limit = .network }
-            if picture > 2 { level = max(level, 2) }        // smooth video would start too heavy
+            // Slow pictures can also mean a slow TV, so a connection that was measured fast keeps its video.
+            if picture > 2, sure < need(level) * 2 { level = max(level, 2) }
         } else if t < 0.055 { if steady(now, picture > 0) { picture -= 1 } } else { goodSince = nil }
     }
     mutating func stillWatching(now: Date = Date()) { seen = now; quick = true }
 
-    private mutating func lower(_ why: Limit, _ now: Date) {
+    private mutating func lower(_ why: Limit, _ now: Date, to fixed: Int? = nil) {
         var l = min(level + 1, Quality.ladder.count - 1)
-        if why == .player { l = max(l, Quality.hd720) }
-        else if kbps > 0 { while l < Quality.ladder.count - 1, Double(Quality.ladder[l].bitrate) / 1000 * 2 > kbps, kbps < Double(Quality.ladder[level].bitrate) / 1000 * 1.5 { l += 1 } }
-        level = l; limit = why; rough = 0; lowered = now
-        penalise(now)
+        if let fixed { l = fixed }
+        else if why == .player { l = max(l, Quality.hd720) }
+        else if kbps > 0 { while l < Quality.ladder.count - 1, need(l) * 2 > kbps, kbps < need(level) * 1.5 { l += 1 } }
+        // A step that failed soon after it was tried waits longer each time, so the picture does not keep changing.
+        let quickly = now.timeIntervalSince(raised) < 60, first = why == .player ? 120.0 : 30
+        for x in 0..<l where x <= level || why == .player {
+            if let b = blocks[x], b.until == .distantFuture { continue }
+            let wait = quickly ? min((blocks[x]?.wait ?? first / 2) * 2, 960) : first
+            blocks[x] = Block(until: now.addingTimeInterval(wait), wait: wait, kbps: kbps, player: why == .player)
+        }
+        level = l; limit = why; rough = 0; lowered = now; cleanSince = nil
     }
 
-    /// A step up that did not last makes the next try wait longer, so the picture does not keep changing.
     private mutating func penalise(_ now: Date) {
-        if now.timeIntervalSince(raised) < 60 { holdoff = min(holdoff * 2, 960) }
+        if now.timeIntervalSince(pictureRaised) < 60 { holdoff = min(holdoff * 2, 960) }
         goodSince = nil
     }
 
     private mutating func steady(_ now: Date, _ canRaise: Bool) -> Bool {
         guard let g = goodSince else { goodSince = now; return false }
         guard now.timeIntervalSince(g) >= holdoff else { return false }
-        if canRaise { raised = now; goodSince = now; return true }
+        if canRaise { pictureRaised = now; goodSince = now; return true }
         if limit != .stalled, level <= 1, picture <= 1 { limit = .none }
         return false
     }

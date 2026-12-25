@@ -32,12 +32,13 @@ final class BrowserSession: CastSession {
     private var lastViewer = Date.distantPast, status = ""
     var onStatus: ((String) -> Void)?
     private var health: [String: Health] = [:], quality = Quality.ladder[1], pictureLevel = 1
-    private var sizeSeq = 0, sps: [UInt8] = []      // pieces before sizeSeq have another picture size
+    private var sizeSeq = 0, sizeID = 1, sps: [UInt8] = []      // pieces before sizeSeq have another picture size
     private var lastPicture = 0.0
     private var still = false, changedAt = 0.0, otherSince: Double?
 
     private struct Wait {
         let v: Viewer, ip: String, from: Int, base: Double, frames: Int
+        let size: Int?      // the picture size the player has now, from players that take a new one without a restart
         let sound, whole, split: Bool, shift: Double     // shift: play the sound this much later. whole: pieces start at a keyframe; split: picture and sound apart
     }
     // Quick mode: only the squares that changed, pushed the moment they change.
@@ -142,6 +143,9 @@ final class BrowserSession: CastSession {
     private var comparing: [String: Any]?, compareTurn = 0
     /// Someone pressed Back on the TV while the pictures were up.
     var onCompareEnd: (() -> Void)?
+    private var newVersion = ""
+    /// A newer version of the app, for a notice on the TV.
+    func setNew(_ v: String) { q.async { self.newVersion = v } }
 
     /// Changes the picture mode on every TV that is open: auto, quick or smooth. The TV remembers it, like a choice in its own menu.
     func askMode(_ m: String) { q.async { self.modeAsk = (self.modeAsk.n + 1, m); for l in self.links.values { l.send(Data([0, 0, 0, 0, 0, 0, 2])) } } }
@@ -383,7 +387,7 @@ final class BrowserSession: CastSession {
             let info: [String: Any] = ["v": pageVersion, "sound": settings.audio, "live": now - lastPicture < 3,
                                        "tip": h.map { Advice.tip($0, Advice.radio()) } ?? "",
                                        "why": h.map { "\($0.limit)" } ?? "none",
-                                       "mac": Self.macID, "macName": Self.macName,
+                                       "new": newVersion, "mac": Self.macID, "macName": Self.macName,
                                        "ext": settings.extended, "angle": angleNews(ip),
                                        "late": behind[ip].map { ($0 + 0.02) } ?? 0,
                                        "q": h?.quick == true ? "\(p.width * 9 / 16)p while moving, \(Quality.sharp(pictureLevel).width * 9 / 16)p when still" : quality.text,
@@ -405,12 +409,12 @@ final class BrowserSession: CastSession {
             reply(v, "200 OK", "text/html; charset=utf-8", Data(page.utf8), store: true)
         case "seg":
             lastSegment = Date()
-            if !videoOn { adapt(); videoOn = true; ring = []; pipeline.setVideo(true) }
+            if !videoOn { health[ip]?.starting(); adapt(); videoOn = true; ring = []; pipeline.setVideo(true) }
             let args = (target.count > 1 ? target[1] : "").split(separator: "&").map(String.init)
             if args.first == "0" { pieces[ip] = nil } else { pieceLanded(ip) }
             func arg(_ k: String) -> String? { args.first { $0.hasPrefix(k + "=") }.map { String($0.dropFirst(k.count + 1)) } }
             waitingSegments.append(Wait(v: v, ip: ip, from: args.first.flatMap { Int($0) } ?? 0, base: arg("b").flatMap(Double.init) ?? 0,
-                                        frames: min(max(arg("n").flatMap { Int($0) } ?? 3, 1), 60), sound: arg("a") != "0",
+                                        frames: min(max(arg("n").flatMap { Int($0) } ?? 3, 1), 60), size: arg("z").flatMap { Int($0) }, sound: arg("a") != "0",
                                         whole: arg("k") == "1", split: arg("s") == "1", shift: min(max((arg("o").flatMap(Double.init) ?? 0) / 1000, -0.4), 0.4)))
             serveSegments()
         case "frame":
@@ -538,7 +542,7 @@ final class BrowserSession: CastSession {
         if note.hasPrefix("catching up") { health[ip, default: Health()].fellBehind() }
         if note.hasPrefix("sound short") { health[ip, default: Health()].soundShort() }
         if note.hasPrefix("simple mode: every way") { health[ip, default: Health()].gaveUpOnVideo() }
-        if note.hasPrefix("screen "), let w = note.split(separator: " ").dropFirst().first.flatMap({ Int($0) }), w < 1200 { health[ip, default: Health()].smallScreen() }
+        if note.hasPrefix("screen "), let w = note.split(separator: " ").dropFirst().first.flatMap({ Int($0) }) { health[ip, default: Health()].screen(width: w) }
         let words = note.split(separator: " ")
         func after(_ w: String) -> Double? { words.firstIndex(of: Substring(w)).flatMap { $0 + 1 < words.count ? Double(words[$0 + 1]) : nil } }
         if note.hasPrefix("auto: ") {
@@ -548,7 +552,7 @@ final class BrowserSession: CastSession {
         if note.hasPrefix("way "), let at = after("at"), let f = latest {
             let behind = max(0, f.time - at)
             let d = (words.firstIndex(of: "dropped").map { words[$0 + 1] } ?? "").split(separator: "/").compactMap { Double($0) }
-            health[ip, default: Health()].smooth(kbps: after("kbps") ?? 0, waits: Int(after("waits") ?? 0), dropped: d.count == 2 && d[1] > 200 ? d[0] / d[1] : 0)
+            health[ip, default: Health()].smooth(kbps: after("kbps") ?? 0, waits: Int(after("waits") ?? 0), dropped: d.count == 2 && d[1] > 80 ? d[0] / d[1] : 0)
             logLine(String(format: "Total delay about %.2f s", behind))
             show(String(format: "TV connected. \(a)Smooth video: %.1f s behind, plus the TV's own delay.", behind))
         } else if note.hasPrefix("pictures "), let n = after("pictures") {
@@ -605,8 +609,8 @@ final class BrowserSession: CastSession {
 
     private func video(_ f: Pipeline.VideoFrame) {
         if f.sps != sps {
-            // Viewers start afresh with the new picture size.
-            if !sps.isEmpty { ring = []; sizeSeq = nextSeq }
+            // Viewers that can change size in the middle get the old pieces first, then new headers. Others start afresh.
+            if !sps.isEmpty { sizeSeq = nextSeq; sizeID += 1 }
             sps = f.sps
         }
         latest = f
@@ -629,13 +633,15 @@ final class BrowserSession: CastSession {
         waitingSegments.removeAll { w in
             let least = max(1, w.frames * quality.fps / 30)
             if w.from != 0, soundIsLate(w.ip, 0.6) { return false }
-            if w.from != 0, abs(w.from) < sizeSeq { reply(w.v, "409 Conflict", "text/plain", ""); return true }
+            let edge = ring.firstIndex { $0.seq >= sizeSeq } ?? ring.count      // the first piece of this size
+            let turn = w.from != 0 && w.size == sizeID - 1 && abs(w.from) >= (ring.first?.seq ?? 0)
+            if w.from != 0, !turn, w.size == nil ? abs(w.from) < sizeSeq : w.size != sizeID { reply(w.v, "409 Conflict", "text/plain", ""); return true }
             var start = ring.firstIndex { $0.seq >= abs(w.from) }
             var sound = w.from > 0, base = w.base      // a negative position marks a viewer that joined without sound
             // New, or about 4 s behind: restart from the newest keyframe.
-            let fresh = w.from == 0 || w.from > nextSeq || abs(w.from) < (ring.first?.seq ?? 0) || nextSeq - abs(w.from) > 300
+            let fresh = w.from == 0 || w.from > nextSeq || abs(w.from) < (ring.first?.seq ?? 0) || !turn && nextSeq - abs(w.from) > 300
             if fresh {
-                guard let keyAt = w.whole ? keys.last(where: { k in ring[k..<keys.last!].filter { $0.video }.count >= least }) : keys.last else { return false }
+                guard let keyAt = w.whole ? keys.last(where: { k in k >= edge && ring[k..<keys.last!].filter { $0.video }.count >= least }) : keys.last(where: { $0 >= edge }) else { return false }
                 if !w.whole, ring.count - keyAt > 40 { pipeline.requestKeyframe(); return false }
                 start = keyAt
                 if w.from == 0 {    // tracks and time base cannot change later
@@ -647,25 +653,26 @@ final class BrowserSession: CastSession {
             }
             guard let start else { return false }
             var stop = ring.count
-            if w.whole {
+            let old = turn && ring[start..<max(start, edge)].contains { $0.video }     // what is left of the old size goes out by itself
+            if old { stop = edge } else if w.whole {
                 guard let k = keys.last, k > start else { return false }     // everything complete so far
                 stop = k
             }
             let part = ring[start..<stop], pictures = part.filter { $0.video }, from = ring[start].time
             // Sound reaches us slightly ahead of its picture, so a fresh start also takes what came just before.
             let sounds = (fresh ? ring[..<stop] : part).filter { !$0.video && $0.time + w.shift >= (fresh ? from : base) }
-            guard pictures.count >= least, !sound || !sounds.isEmpty else { return false }
+            guard pictures.count >= (old ? 1 : least), !sound || !sounds.isEmpty || old else { return false }
 
             var frames: [FMP4.Sample] = []
             for (i, p) in pictures.enumerated() {
-                let d = i + 1 < pictures.count ? pictures[i + 1].time - p.time : 1 / Double(quality.fps)
+                let d = i + 1 < pictures.count ? pictures[i + 1].time - p.time : old && edge < ring.count ? min(1, max(0.01, ring[edge].time - p.time)) : 1 / Double(quality.fps)
                 frames.append(.init(data: p.data, duration: Int((d * 90000).rounded()), key: p.key))
             }
             let vrun = FMP4.Run(track: 1, time: Int64(((pictures[0].time - base) * 90000).rounded()), samples: frames)
-            let arun = sound ? FMP4.Run(track: 2, time: Int64(((sounds[0].time + w.shift - base) * 48000).rounded()),
+            let arun = sound && !sounds.isEmpty ? FMP4.Run(track: 2, time: Int64(((sounds[0].time + w.shift - base) * 48000).rounded()),
                                         samples: sounds.map { .init(data: $0.data, duration: 1024, key: true) }) : nil
             func header(_ v: Bool, _ a: Bool) -> [UInt8] {
-                fresh ? FMP4.initSegment(sps: f.sps, pps: f.pps, width: quality.width, height: quality.height, video: v, audio: a) : []
+                fresh || turn && !old && v ? FMP4.initSegment(sps: f.sps, pps: f.pps, width: quality.width, height: quality.height, video: v, audio: a) : []
             }
             let next = ring[stop - 1].seq + 1
             var body: [UInt8], first: Int
@@ -679,7 +686,7 @@ final class BrowserSession: CastSession {
             }
             let seconds = Double(pictures.count) / Double(quality.fps), was = pieces[w.ip]
             pieces[w.ip] = (ProcessInfo.processInfo.systemUptime, seconds, body.count, was?.load ?? 0.3, was?.sum ?? (0, 0), was?.count ?? 0)
-            reply(w.v, "200 OK", "video/mp4", Data(body), "X-Angle: \(angleTurn)\r\nX-Next: \(sound ? next : -next)\r\nX-Base: \(base)\r\nX-Split: \(first)\r\nX-Seconds: \(Double(pictures.count) / Double(quality.fps))\r\nX-Codecs: \(FMP4.codecs(sps: f.sps, audio: sound))\r\n")
+            reply(w.v, "200 OK", "video/mp4", Data(body), "X-Angle: \(angleTurn)\r\nX-Size: \(old ? sizeID - 1 : sizeID)\r\nX-Next: \(sound ? next : -next)\r\nX-Base: \(base)\r\nX-Split: \(first)\r\nX-Seconds: \(Double(pictures.count) / Double(quality.fps))\r\nX-Codecs: \(FMP4.codecs(sps: f.sps, audio: sound))\r\n")
             return true
         }
     }
@@ -1220,7 +1227,11 @@ function check(){hi(function(o,code){
   else if(off||++misses>=2)lost(o,code);
   setTimeout(check,off||misses?3000:10000)})}
 var TITLE={network:'Slow connection',player:'Picture lowered for this TV',stalled:'Smooth video stopped'};
-function advise(o){var x=o.tip,d=Date.now();
+// A new version of the Mac app: said once on each TV, and only when nothing else is on top.
+var toldNew='';
+function newVersion(o){if(!o['new']||toldNew===o['new']||!armed||shown())return;toldNew=o['new'];try{if(localStorage.getItem('toldNew')===toldNew)return;localStorage.setItem('toldNew',toldNew)}catch(e){}
+ banner('new','good','TellyBeam '+toldNew+' is available','Open TellyBeam on '+(o.macName||'the Mac')+' and click Get It.',10000,1)}
+function advise(o){newVersion(o);var x=o.tip,d=Date.now();
  if(!x){if(tipText){tipText='';clear('net');banner('net','good','Connection is good again','Full quality is back.',3500,0)}
   // Late without being slow enough for advice: say so when it lasts.
   lateN=simple&&o.late>0.3?lateN+1:0;if(lateN>1&&d-lateAt>300000){lateAt=d;banner('late','wifi','The picture is running late','About '+o.late.toFixed(1)+' s behind. The Mac is sending lighter pictures.',6000,1)}return}
@@ -1235,7 +1246,9 @@ function work(x){return 'unpack '+x.dec.toFixed(0)+' ms, draw '+x.draw.toFixed(1
 var ctx=null,gain=null,soundRun=0,picRun=0;
 var soundLag=0,sync=0,SID=Math.random().toString(36).slice(2,10);try{sync=Math.max(-400,Math.min(400,+localStorage.getItem('sync')||0))}catch(e){}
 var tele=null,audioFails=0;
-function quiet(){soundLag=0;ear=null;soundRun++;if(tele){try{tele.pause();tele.removeAttribute('src');tele.load()}catch(e){}tele=null}if(ctx&&ctx.close)try{ctx.close()}catch(e){}ctx=gain=null}
+// A sound player that is closed while it starts answers with an error nobody needs.
+function mild(p){if(p&&p['catch'])p['catch'](function(){})}
+function quiet(){soundLag=0;ear=null;soundRun++;if(tele){try{tele.pause();tele.removeAttribute('src');tele.load()}catch(e){}tele=null}if(ctx&&ctx.close)try{mild(ctx.close())}catch(e){}ctx=gain=null}
 function sound(){quiet();var run=soundRun,AC=window.AudioContext||window.webkitAudioContext;if(!AC||audioFails>1||/[?&]aac/.test(location.search))return aacSound(run);
  var step='open';try{ctx=new AC();step='gain';gain=ctx.createGain();gain.gain.value=soundOn?1:0;step='connect';gain.connect(ctx.destination)}
  catch(e){note('Web Audio '+e.name+' at '+step+': '+e.message);audioFails++;quiet();run=soundRun;setTimeout(function(){if((simple||auto)&&run===soundRun)sound()},800);return}
@@ -1554,16 +1567,19 @@ var ice=null;
 function freeze(){if(auto||simple||!v.videoWidth)return;try{if(!ice){ice=document.createElement('canvas');cv.parentNode.insertBefore(ice,cv);ice.style.cssText='position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain'}
  ice.width=v.videoWidth;ice.height=v.videoHeight;ice.getContext('2d').drawImage(v,0,0);ice.style.display=''}catch(e){thaw()}}
 function thaw(){if(ice)ice.style.display='none'}
+var seam=true;      // the player takes a new picture size without starting again
+function sizeNote(){var vh=v.videoHeight,dd=Date.now();
+    if(tall0&&vh!==tall0&&dd-sizeAt>30000){sizeAt=dd;banner('size',vh>tall0?'good':'wifi',vh>tall0?'Sharper picture':'Picture lowered','Now '+vh+'p'+(vh>tall0?'.':', to keep the video smooth.'),3500,0)}tall0=vh}
 function video(){
  if(simple)return;
  if(auto&&Date.now()<restTill){var g0=++gen;setTimeout(function(){if(g0===gen)video()},restTill-Date.now());return}
  var MS=window.MediaSource||window.WebKitMediaSource;if(!MS)return pictures('no MediaSource');
  var W=ways[way],me=++gen,ms=new MS(),sb=null,bufs=[],xhr=null,from=0,base0='',timer=0,over=false,started=false,leaving=false;
- var now=Date.now(),born=now,lastEnd=-1,endAt=now,lastC=-1,moveAt=now,replyAt=now,appendAt=now,seekAt=0,replies=0,appends=0,seeks=0,reportC=0,reportAt=0,waits=0,saved=false,got=0,took=0,piece=0,calmAt=now;
+ var now=Date.now(),born=now,lastEnd=-1,endAt=now,lastC=-1,moveAt=now,replyAt=now,appendAt=now,seekAt=0,replies=0,appends=0,seeks=0,reportC=0,reportAt=0,size='',turnAt=0,drops=0,shown=0,waits=0,saved=false,got=0,took=0,piece=0,calmAt=now;
  function list(b){var x=[],i;for(i=0;i<b.length&&i<4;i++)x.push(b.start(i).toFixed(2)+'-'+b.end(i).toFixed(2));return '['+x.join(' ')+']'}
  function state(){var d=Date.now(),x='',i;for(i=0;i<bufs.length;i++)x+=' sb'+i+list(bufs[i].b.buffered)+(bufs[i].b.updating?'updating':'')+'q'+bufs[i].q.length;
   return 'pos '+v.currentTime.toFixed(2)+' buf '+list(v.buffered)+x+' rs'+v.readyState+(v.seeking?' seeking':'')+(v.paused?' paused':'')+' ms='+ms.readyState+' replies '+replies+' ('+(d-replyAt)+'ms ago) appends '+appends+' ('+(d-appendAt)+'ms ago) seeks '+seeks}
- function end(why){if(over)return;var st='';try{st=why?state():''}catch(e){}over=true;clearInterval(timer);try{if(xhr)xhr.abort()}catch(e){}if(why&&me===gen){if(!started){try{v.removeAttribute('src');v.load()}catch(e){}}failed(why+'; '+st,Date.now()-born,started)}}
+ function end(why){if(over)return;var st='';try{st=why?state():''}catch(e){}over=true;clearInterval(timer);try{if(xhr)xhr.abort()}catch(e){}if(why&&me===gen){if(turnAt&&Date.now()-turnAt<15000){seam=false;note('this player needs a restart for a new size')}if(!started){try{v.removeAttribute('src');v.load()}catch(e){}}failed(why+'; '+st,Date.now()-born,started)}}
  if(stop)stop();stop=function(){end()};
  eye=function(){return started&&!over&&!v.seeking?+base0+v.currentTime:null};eyeOff=null;
  function feed(o){if(over||o.b.updating||!o.q.length)return;var q=o.q;
@@ -1586,21 +1602,22 @@ function video(){
    if(started&&!v.paused){var rate=lag>hold+0.6?1.05:1;if(auto&&(ctx||tele)&&lag>hold+0.4)rate=1.1;if(v.playbackRate!==rate)try{v.playbackRate=rate}catch(e){}}
    if(!saved&&started&&d-born>20000){saved=true;rests=falls=0;try{localStorage.setItem('way4',way);if(way)localStorage.setItem('way4At',Date.now())}catch(e){}}
    if(v.paused&&c>=a-0.05&&lag>=hold){var p=v.play();if(p&&p['catch'])p['catch'](function(){})}
-   if(!started&&!v.paused&&!v.seeking&&v.readyState>2){started=true;hiccups=0;setTimeout(thaw,250);reportC=c;reportAt=d-7000;note('playing way '+way+' '+v.videoWidth+'x'+v.videoHeight+(W.a?'':' without sound'));onTop();live();var vh=v.videoHeight,dd=Date.now();
-    if(tall0&&vh!==tall0&&dd-sizeAt>30000){sizeAt=dd;banner('size',vh>tall0?'good':'wifi',vh>tall0?'Sharper picture':'Picture lowered','Now '+vh+'p'+(vh>tall0?'.':', to keep the video smooth.'),3500,0)}tall0=vh}
-   if(started&&d-reportAt>=10000){var qy=v.getVideoPlaybackQuality?v.getVideoPlaybackQuality():{};
-    note('way '+way+' lag '+(z-c).toFixed(2)+'s moved '+(c-reportC).toFixed(1)+'s dropped '+qy.droppedVideoFrames+'/'+qy.totalVideoFrames+' waits '+waits+' reserve '+hold.toFixed(1)+' kbps '+(took>0?Math.round(got*8/took):0)+' at '+((+base0)+c).toFixed(3));reportC=c;reportAt=d;got=took=0}
+   if(!started&&!v.paused&&!v.seeking&&v.readyState>2){started=true;hiccups=0;setTimeout(thaw,250);reportC=c;reportAt=d-7000;note('playing way '+way+' '+v.videoWidth+'x'+v.videoHeight+(W.a?'':' without sound'));onTop();live();sizeNote()}
+   if(started&&v.videoHeight&&v.videoHeight!==tall0)sizeNote();
+   if(started&&d-reportAt>=10000){var qy=v.getVideoPlaybackQuality?v.getVideoPlaybackQuality():{};if(qy.totalVideoFrames===undefined)qy={droppedVideoFrames:v.webkitDroppedFrameCount||0,totalVideoFrames:v.webkitDecodedFrameCount||0};
+    var lost=Math.max(0,qy.droppedVideoFrames-drops),all0=Math.max(0,qy.totalVideoFrames-shown);drops=qy.droppedVideoFrames;shown=qy.totalVideoFrames;
+    note('way '+way+' lag '+(z-c).toFixed(2)+'s moved '+(c-reportC).toFixed(1)+'s dropped '+lost+'/'+all0+' waits '+waits+' reserve '+hold.toFixed(1)+' kbps '+(took>0?Math.round(got*8/took):0)+' at '+((+base0)+c).toFixed(3));reportC=c;reportAt=d;got=took=0}
    if(c-b.start(0)>20)for(var i=0;i<bufs.length;i++)if(!bufs[i].b.updating&&!bufs[i].q.length)try{bufs[i].b.remove(0,c-8)}catch(e){}}
   if(leaving)return;if(d-endAt>7000)end('no new data');else if(d-moveAt>7000)end('picture stuck')}
  ms.addEventListener('sourceopen',function(){if(!sb&&!over&&!xhr)ask()});
- function ask(){if(over)return;xhr=new XMLHttpRequest();xhr.open('GET',base+'/seg?'+from+'&b='+base0+'&n='+W.n+'&a='+W.a+'&k='+W.k+'&s='+W.s+'&o='+sync+'&t='+Date.now());xhr.responseType='arraybuffer';xhr.timeout=8000;
+ function ask(){if(over)return;xhr=new XMLHttpRequest();xhr.open('GET',base+'/seg?'+from+'&b='+base0+'&n='+W.n+'&a='+W.a+'&k='+W.k+'&s='+W.s+(seam&&size?'&z='+size:'')+'&o='+sync+'&t='+Date.now());xhr.responseType='arraybuffer';xhr.timeout=8000;
   xhr.onerror=function(){end('network error')};xhr.ontimeout=function(){end('network timeout')};
   var h0=0;xhr.onreadystatechange=function(){if(this.readyState===2)h0=Date.now()};
   xhr.onload=function(){if(over)return;if(xhr.status===409){leaving=true;return restart()}     // new picture size
    if(h0&&xhr.response&&xhr.response.byteLength>20000){got+=xhr.response.byteLength;took+=Math.max(1,Date.now()-h0)}
    if(xhr.status!==200)return end('http '+xhr.status);
    replies++;W0.n++;W0.by+=xhr.response.byteLength;replyAt=Date.now();from=xhr.getResponseHeader('X-Next');
-   base0=xhr.getResponseHeader('X-Base');if(+xhr.getResponseHeader('X-Angle')!==angleN)hi(function(){});
+   base0=xhr.getResponseHeader('X-Base');var sz=xhr.getResponseHeader('X-Size');if(size&&sz!==size){turnAt=Date.now();note('new picture size without a restart')}size=sz;if(+xhr.getResponseHeader('X-Angle')!==angleN)hi(function(){});
    piece=Math.max(Math.min(1.1,+xhr.getResponseHeader('X-Seconds')||0),piece*0.95);
    if(!sb){var co=xhr.getResponseHeader('X-Codecs').split(', '),types=W.s?['video/mp4; codecs="'+co[0]+'"']:['video/mp4; codecs="'+co.join(', ')+'"'];
     if(W.s&&co[1])types.push('audio/mp4; codecs="'+co[1]+'"');
@@ -1616,7 +1633,7 @@ function video(){
 function isFull(){return !!(document.fullscreenElement||document.webkitFullscreenElement)}
 function setFull(on){var d=document,e=d.documentElement,f=on?(e.requestFullscreen||e.webkitRequestFullscreen):(d.exitFullscreen||d.webkitExitFullscreen);
  if(f&&isFull()!==on){var p=f.call(on?e:d);if(p&&p['catch'])p['catch'](function(){})}}
-function setSound(on){soundOn=on;mute();if(gain)gain.gain.value=on?1:0;if(tele){tele.muted=!on;if(on&&tele.paused){var pp=tele.play();if(pp&&pp['catch'])pp['catch'](function(){})}}if(on&&ctx&&ctx.resume)try{ctx.resume()}catch(e){}}
+function setSound(on){soundOn=on;mute();if(gain)gain.gain.value=on?1:0;if(tele){tele.muted=!on;if(on&&tele.paused){var pp=tele.play();if(pp&&pp['catch'])pp['catch'](function(){})}}if(on&&ctx&&ctx.resume)try{mild(ctx.resume())}catch(e){}}
 function full(){armed=true;setSound(true);setFull(true);clear('link');press()}
 
 // Menu for a TV remote. Many remotes move a mouse pointer: moving it opens the menu, and OK clicks. Others send arrow keys.

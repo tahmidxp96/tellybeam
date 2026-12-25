@@ -8,12 +8,12 @@
 No Apple TV, no cable, no dongle, and nothing to install on the TV.
 
 [![Latest release](https://img.shields.io/github/v/release/tahmidxp96/tellybeam?style=flat-square&color=1f5fe0&label=release)](https://github.com/tahmidxp96/tellybeam/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/tahmidxp96/tellybeam/TellyBeam.zip?style=flat-square&color=1f5fe0&label=downloads)](https://github.com/tahmidxp96/tellybeam/releases)
+[![Downloads](https://img.shields.io/github/downloads/tahmidxp96/tellybeam/total?style=flat-square&color=1f5fe0&label=downloads)](https://github.com/tahmidxp96/tellybeam/releases)
 ![macOS 14 or later](https://img.shields.io/badge/macOS-14%2B-0c1230?style=flat-square&logo=apple)
 ![Apple silicon and Intel](https://img.shields.io/badge/Mac-Apple%20silicon%20%2B%20Intel-0c1230?style=flat-square)
 ![Written in Swift](https://img.shields.io/badge/Swift-native-ff7a59?style=flat-square&logo=swift&logoColor=white)
 
-[**Download for Mac**](https://github.com/tahmidxp96/tellybeam/releases/latest/download/TellyBeam.zip) · [Website](https://tahmidxp96.github.io/tellybeam/) · [All the ways to cast a Mac to a TV](https://tahmidxp96.github.io/tellybeam/cast-mac-to-tv-without-apple-tv.html) · [Report a problem](https://github.com/tahmidxp96/tellybeam/issues)
+[**Download for Mac**](https://github.com/tahmidxp96/tellybeam/releases/latest/download/TellyBeam.dmg) · [Website](https://tahmidxp96.github.io/tellybeam/) · [All the ways to cast a Mac to a TV](https://tahmidxp96.github.io/tellybeam/cast-mac-to-tv-without-apple-tv.html) · [Report a problem](https://github.com/tahmidxp96/tellybeam/issues)
 
 <img src="docs/img/social.png" alt="A TV showing a Mac desktop with TellyBeam's remote-control menu on top">
 
@@ -60,7 +60,8 @@ TellyBeam keeps checking how well the TV keeps up, and moves between these steps
 
 - **Sound goes first.** On a slow network it is packed to about a quarter of its size, and the picture waits for it.
 - **Text stays sharp.** A still page keeps its detail and gives up smoothness instead. In quick mode, the picture sharpens as soon as it stops moving.
-- **It goes back up** once the network has been steady for a while.
+- **It always aims for the top.** As soon as your network has room, usually within half a minute, it goes straight back to the best picture, without restarting the video.
+- **Only a real reason lowers it.** A sound gap or a busy moment on a fast network doesn't cost you the 1080p picture.
 - **With more than one TV,** the slowest one decides the quality.
 
 ## Privacy and security
@@ -75,7 +76,7 @@ TellyBeam keeps checking how well the TV keeps up, and moves between these steps
 
 ## Install
 
-**Download:** get [TellyBeam.zip](https://github.com/tahmidxp96/tellybeam/releases/latest/download/TellyBeam.zip), open it, and move TellyBeam to Applications.
+**Download:** get [TellyBeam.dmg](https://github.com/tahmidxp96/tellybeam/releases/latest/download/TellyBeam.dmg), open it, and drag TellyBeam to Applications.
 
 The first time, macOS says it can't check the app. TellyBeam is not notarized, because that needs a paid Apple developer membership. If you trust it:
 

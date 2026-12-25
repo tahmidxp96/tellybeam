@@ -30,16 +30,22 @@ enum Update {
 }
 
 @MainActor final class Updater: ObservableObject {
-    @Published private(set) var found: Update.Release?
+    /// Kept between launches: a version that was found stays in sight until it is installed.
+    @Published private(set) var found: Update.Release? {
+        didSet { model.newVersion = found?.version ?? "" }
+    }
     @Published private(set) var busy = false
     @Published var automatic = UserDefaults.standard.object(forKey: "autoUpdate") as? Bool ?? true {
         didSet { UserDefaults.standard.set(automatic, forKey: "autoUpdate"); if automatic { checkIfDue() } }
     }
     private let model: Model
     private var timer: Timer?
-    init(_ m: Model) { model = m }
+    init(_ m: Model, pretend: Update.Release? = nil) { model = m; if let pretend { found = pretend } }      // pretend: for pictures of the window
 
     func start() {
+        if let k = UserDefaults.standard.stringArray(forKey: "updateFound"), k.count == 2, let page = URL(string: k[1]) {
+            found = k[0].compare(Update.version, options: .numeric) == .orderedDescending ? .init(version: k[0], page: page) : nil
+        }
         checkIfDue()
         timer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in MainActor.assumeIsolated { self.checkIfDue() } }
     }
@@ -56,6 +62,7 @@ enum Update {
             defer { busy = false }
             do {
                 found = try await Update.find()
+                UserDefaults.standard.set(found.map { [$0.version, $0.page.absoluteString] }, forKey: "updateFound")
                 UserDefaults.standard.set(Date(), forKey: "updateCheck")
                 if let r = found { logLine("Update: \(r.version) is available") }
                 if !byHand { return askWhenFree() }

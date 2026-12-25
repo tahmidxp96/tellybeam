@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds TellyBeam.app. Needs only the Xcode Command Line Tools.
 #   ./build.sh            for this Mac
-#   ./build.sh --release  for Apple silicon and Intel, plus dist/TellyBeam.zip
+#   ./build.sh --release  for Apple silicon and Intel, plus dist/TellyBeam.dmg and .zip
 set -e
 cd "$(dirname "$0")"
 APP=TellyBeam.app; ARCHS=$(uname -m)
@@ -26,6 +26,10 @@ ID=$(security find-identity -p codesigning | awk '/"CastMirror Local Signing"/ {
 codesign --force --options runtime --sign "${ID:--}" "$APP"
 if [ "$1" = "--release" ]; then
   ditto -c -k --keepParent "$APP" dist/TellyBeam.zip
-  (cd dist && shasum -a 256 TellyBeam.zip > TellyBeam.zip.sha256 && cat TellyBeam.zip.sha256)
+  # The disk image is for people, the zip for install.sh and older links.
+  D=$(mktemp -d); ditto "$APP" "$D/TellyBeam.app"; ln -s /Applications "$D/Applications"
+  hdiutil create -quiet -volname TellyBeam -srcfolder "$D" -fs HFS+ -format UDZO -ov dist/TellyBeam.dmg; rm -rf "$D"
+  codesign --force --sign "${ID:--}" dist/TellyBeam.dmg
+  (cd dist && for F in TellyBeam.zip TellyBeam.dmg; do shasum -a 256 $F > $F.sha256; cat $F.sha256; done)
 fi
 echo "Built $PWD/$APP"

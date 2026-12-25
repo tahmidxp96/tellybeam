@@ -177,3 +177,15 @@ The code was switched on once for everybody at the first start of 2.12.
 - Viewers in auto mode now count all the time, and the size is settled before the video starts. When a restart is needed anyway, the quick pictures are on top first; smooth video alone keeps its last picture (`freeze`).
 - `tests/no_black.js` watches every frame of the page while the size changes, with a second viewer that has a better connection.
 - Test browsers may not reach ports 8080 to 9090, where the person's own cast is, and they are closed when a test crashes.
+
+## Always the best size (2.16)
+- What was wrong, found in a real log of a TV that got 540p on a line that never measured below 17 Mbps: every gap in the sound lowered the video a step, whatever the line; slow quick pictures did the same; the way back was one step a minute, was reset by each switch to quick, and after a failed try the wait doubled up to 16 minutes and never shrank. Players that can't be timed never got the top step, a small screen was raised past 720p, and old Chrome reported no dropped pictures.
+- `Health` now keeps smooth video and quick pictures apart. Video climbs straight to the best step whose bitrate fits twice into the slower of the last two measurements, after two clean reports. When smooth video starts again it takes that step at once.
+- A step is left out only for a measured reason, each step by itself: 30 s after network trouble, 120 s after dropped pictures, doubling (up to 16 min) only when it fails within a minute of being tried. A line that got twice as fast ends the wait. A step that held for 5 min is forgiven.
+- Sound gaps and catching up lower the video only on a tight line. On a fast one it takes four in a minute, and the size stays 1080p.
+- **Size changes in the middle of the stream**: the page sends the size it has (`z`), gets the remaining old pieces, then new headers in the same `SourceBuffer`. No restart. If the player fails within 15 s of that, the page goes back to restarting (`seam`). Pages without `z` get 409 as before.
+- `tests/check_quality.swift` runs the rules on a pretend clock and can replay a log; `tests/slow_net.js APP smooth better|worse` plays through a line that changes.
+
+## News of a new version (2.16)
+- The window shows it also while casting, the Dock icon gets a badge, the menu bar icon a dot, and each TV says it once (`newVersion`). What was found is kept between launches.
+- `tests/new_version.js` checks the TV's part.
