@@ -103,3 +103,7 @@ open TellyBeam.app
 ```
 
 `./build.sh --release` builds for Apple silicon and Intel. `tests/run.sh` checks casting against simulated receivers and needs ffmpeg.
+
+## License
+
+[MIT](LICENSE). You can use, change and share the code, as long as you keep the copyright notice.
