@@ -1230,7 +1230,7 @@ var TITLE={network:'Slow connection',player:'Picture lowered for this TV',stalle
 // A new version of the Mac app: said once on each TV, and only when nothing else is on top.
 var toldNew='';
 function newVersion(o){if(!o['new']||toldNew===o['new']||!armed||shown())return;toldNew=o['new'];try{if(localStorage.getItem('toldNew')===toldNew)return;localStorage.setItem('toldNew',toldNew)}catch(e){}
- banner('new','good','TellyBeam '+toldNew+' is available','Open TellyBeam on '+(o.macName||'the Mac')+' and click Get It.',10000,1)}
+ banner('new','good','TellyBeam '+toldNew+' is available','Open TellyBeam on '+(o.macName||'the Mac')+' and click Update.',10000,1)}
 function advise(o){newVersion(o);var x=o.tip,d=Date.now();
  if(!x){if(tipText){tipText='';clear('net');banner('net','good','Connection is good again','Full quality is back.',3500,0)}
   // Late without being slow enough for advice: say so when it lasts.

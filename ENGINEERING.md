@@ -124,7 +124,7 @@ Light, Medium and Strong are further apart, and the TV shows a short notice afte
 
 ## Updates (2.12)
 `Sources/Updater.swift` follows GitHub's link to the newest release about once a day (`updateCheck`) and compares the version in it. A newer one is offered once in a message (`updateAsked`), never while casting,
-and then stays in the window and menus. The app only opens the release page; it downloads and installs nothing. (2.11 installed updates itself.) Checks: `tests/update.sh`.
+and then stays in the window and menus. Since 2.17 it installs them too, see below. Checks: `tests/update.sh`.
 
 ## Sound on slow connections (2.12)
 Measured with `node tests/slow_net.js APP quick|auto good|slow|verylow|stalls`, which puts a pretend slow line between the app and Chrome. What was wrong in 2.11, and what changed:
@@ -189,3 +189,15 @@ The code was switched on once for everybody at the first start of 2.12.
 ## News of a new version (2.16)
 - The window shows it also while casting, the Dock icon gets a badge, the menu bar icon a dot, and each TV says it once (`newVersion`). What was found is kept between launches.
 - `tests/new_version.js` checks the TV's part.
+
+## Window pages (2.16)
+The main page stays short; `Model.Pane` holds the page in view (`angle`, `devices`, `another`, `others`). Requests from a TV and problems show on every page. `keepInSight()` moves the window up when it would reach under the Dock.
+
+## One-click updates (2.17)
+**Update** looks at the newest release again, downloads `TellyBeam.zip` and `TellyBeam.zip.sha256` from it, and compares them. The app inside must be whole, be `local.tellybeam`, and hold the version the release names.
+It is copied beside the running app and swapped in with one `renamex_np(RENAME_SWAP)`, so there is a complete app at every moment. Then TellyBeam quits and a small shell waits for that and opens it again. While casting, the update waits for the cast to end, or is installed at quit.
+
+**What is trusted is the GitHub account.** The checksum lies beside the download, so it catches damage, not a stranger who can publish releases. A different signer is accepted, after a warning that macOS will ask for Screen Recording again. That way no certificate has to be kept.
+Where the app can't replace itself (opened from the disk image, or no right to change the folder) it offers the download page.
+
+`build.sh --release` makes the zip for updates and `install.sh`, and `TellyBeam.dmg` for people. The update needs the zip and its checksum in every release, under these names. Checks: `tests/update.sh`, which also presses the button through `tests/check_updater.swift`.

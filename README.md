@@ -91,7 +91,7 @@ curl -fsSL https://raw.githubusercontent.com/tahmidxp96/tellybeam/main/install.s
 
 [The script](install.sh) checks that the download is complete and undamaged. macOS doesn't show its "can't check the app" message for files downloaded this way, so read the script first if you want to know what it does.
 
-**Updates:** TellyBeam checks GitHub once a day and tells you when there is a new version. Click **Open Download Page**, then replace the app as you did the first time, or run the Terminal command again. Turn the check off with **TellyBeam → Check for Updates Automatically**.
+**Updates:** TellyBeam checks GitHub once a day and tells you when there is a new version. Click **Update**: it downloads the new version from this page's releases, compares it with the checksum published there, replaces itself and opens again. If you are casting, it waits until you stop. Turn the check off with **TellyBeam → Check for Updates Automatically**. Versions before 2.17 are replaced by hand once, as in the first install.
 
 When you first cast, macOS asks for **Screen Recording** permission. Allow it, then reopen TellyBeam.
 

@@ -290,8 +290,14 @@ struct ContentView: View {
                 HStack {
                     Label("TellyBeam \(u.version) is available", systemImage: "arrow.down.circle.fill")
                     Spacer()
-                    Button("Get It…") { up.openPage() }.help("Opens the download page on GitHub")
+                    switch up.step {
+                    case .none: Button("Update") { up.update() }.help("Downloads it from GitHub, then closes and opens TellyBeam")
+                    case .loading: ProgressView().controlSize(.small); Text("Downloading…").foregroundStyle(.secondary)
+                    case .waiting: Text("Ready").foregroundStyle(.secondary)
+                    case .installing: ProgressView().controlSize(.small); Text("Installing…").foregroundStyle(.secondary)
+                    }
                 }
+                if up.step == .waiting { Text("It installs when you stop casting.").font(.callout).foregroundStyle(.secondary) }
             }
         }
         switch m.state {
@@ -740,7 +746,7 @@ private struct ModeCard: View {
         showWindow(nil)
         model.launch()
         updater.start()
-        model.$state.filter { $0 == .idle }.receive(on: RunLoop.main).sink { [weak self] _ in MainActor.assumeIsolated { self?.updater.askWhenFree() } }.store(in: &watching)
+        model.$state.filter { $0 == .idle }.receive(on: RunLoop.main).sink { [weak self] _ in MainActor.assumeIsolated { self?.updater.whenFree() } }.store(in: &watching)
     }
 
     // MARK: menus
@@ -851,7 +857,7 @@ private struct ModeCard: View {
         if i.action == #selector(startSecond(_:)) { i.state = model.state != .idle && model.extend ? .on : .off }
         let tag = i.representedObject as? String
         switch i.action {
-        case #selector(checkUpdates(_:)): i.title = updater.found.map { "Get TellyBeam \($0.version)…" } ?? "Check for Updates…"
+        case #selector(checkUpdates(_:)): i.title = updater.found.map { updater.step == .waiting ? "TellyBeam \($0.version) Installs When You Stop Casting" : "Update to TellyBeam \($0.version)…" } ?? "Check for Updates…"
         case #selector(toggleUpdates(_:)): i.state = updater.automatic ? .on : .off
         case #selector(toggleSound(_:)): i.state = model.sound ? .on : .off
         case #selector(toggleQuiet(_:)): i.state = model.quietMac ? .on : .off
@@ -864,7 +870,7 @@ private struct ModeCard: View {
         return switch i.action {
         case #selector(toggleSound(_:)), #selector(toggleCode(_:)), #selector(pickScreen(_:)): model.state == .idle
         case #selector(toggleQuiet(_:)): model.sound
-        case #selector(checkUpdates(_:)): !updater.busy
+        case #selector(checkUpdates(_:)): !updater.busy && updater.step == .none
         case #selector(pickMode(_:)), #selector(matchSeat(_:)): model.onTV
         case #selector(toggleAngle(_:)): model.angle.tuned
         case #selector(startCopy(_:)), #selector(startSecond(_:)): model.state == .idle
@@ -874,7 +880,7 @@ private struct ModeCard: View {
         }
     }
 
-    @objc func checkUpdates(_ s: Any?) { if updater.found != nil { updater.openPage() } else { updater.check(byHand: true) } }
+    @objc func checkUpdates(_ s: Any?) { if updater.found != nil { updater.update() } else { updater.check(byHand: true) } }
     @objc func toggleUpdates(_ s: Any?) { updater.automatic.toggle() }
     @objc func toggleSound(_ s: Any?) { model.sound.toggle() }
     @objc func toggleQuiet(_ s: Any?) { model.quietMac.toggle() }
@@ -904,7 +910,9 @@ private struct ModeCard: View {
 
     func applicationShouldHandleReopen(_ a: NSApplication, hasVisibleWindows: Bool) -> Bool { if !hasVisibleWindows { showWindow(nil) }; return true }
     func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { model.state == .idle }
+    func applicationWillTerminate(_ n: Notification) { updater.atQuit() }
     func applicationShouldTerminate(_ a: NSApplication) -> NSApplication.TerminateReply {
+        updater.quitting = true
         if model.state == .idle { return .terminateNow }
         Task { await model.stop(); a.reply(toApplicationShouldTerminate: true) }   // tell the TV to stop first
         return .terminateLater
@@ -984,9 +992,9 @@ func commandLine(_ args: [String]) async -> Int32 {
     if let u = Bundle.main.url(forResource: "TellyBeamIcon", withExtension: "icns"), let i = NSImage(contentsOf: u) { NSApp.applicationIconImage = i }
     let kept = UserDefaults.standard.object(forKey: "extend"), angle = UserDefaults.standard.object(forKey: "seat")
     defer { UserDefaults.standard.set(kept, forKey: "extend"); UserDefaults.standard.set(angle, forKey: "seat") }     // pictures must not change the person's choice
-    func shot(_ name: String, dark: Bool, new: String? = nil, _ set: (Model) -> Void) {
+    func shot(_ name: String, dark: Bool, new: String? = nil, step: Updater.Step = .none, _ set: (Model) -> Void) {
     let m = Model(); m.devices = []; set(m)
-        let host = NSHostingView(rootView: ContentView(m: m, up: Updater(m, pretend: new.map { .init(version: $0, page: Update.feed) })).background(Color(nsColor: .windowBackgroundColor)).environment(\.controlActiveState, .key))
+        let host = NSHostingView(rootView: ContentView(m: m, up: Updater(m, pretend: new.map { .init(version: $0, page: Update.feed) }, step: step)).background(Color(nsColor: .windowBackgroundColor)).environment(\.controlActiveState, .key))
         let w = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: [.titled], backing: .buffered, defer: false)
         w.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         w.contentView = host
@@ -998,6 +1006,8 @@ func commandLine(_ args: [String]) async -> Int32 {
     }
     shot("1-start", dark: false) { _ in }
     shot("16-update-idle", dark: false, new: "9.9") { _ in }
+    shot("23-update-loading", dark: false, new: "9.9", step: .loading) { _ in }
+    shot("24-update-waiting", dark: true, new: "9.9", step: .waiting) { $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind" }
     shot("17-update-casting", dark: true, new: "9.9") { $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind" }
     for (n, name) in ["tv", "tv.fill"].enumerated() {
         guard let i = menuBarIcon(name, dot: true, "") else { continue }
@@ -1052,7 +1062,7 @@ let args = Array(CommandLine.arguments.dropFirst())
 if args.contains(where: { ["--discover", "--dlna", "--miracast", "--browser"].contains($0) }) {
     Task.detached { exit(await commandLine(args)) }
     dispatchMain()
-} else if args.contains("--check-update") {
+} else if args.contains("--check-update") || args.contains("--self-update") {
     Task.detached { exit(await Update.commandLine(args)) }
     dispatchMain()
 } else if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
