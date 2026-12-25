@@ -47,7 +47,7 @@ stops. It relies on an undocumented macOS feature, so a system update could brea
 
 - **Adaptive quality** (`Sources/Quality.swift`): each viewer reports its download speed, stalls and dropped pictures every 10 s.
   The stream moves between 1080p at 10 Mbps and 540p at 0.9 Mbps. On a slow link a mostly still screen keeps 1080p and drops to
-  15 pictures a second, while moving video drops to 720p. One stream serves every viewer, so the slowest one decides.
+  15 pictures a second, while moving video drops to 720p. Since 2.19 every viewer has its own stream, see below.
 - **Tips**: the TV page shows one suggestion when something holds quality back, such as weak Wi-Fi.
 - **Offline page**: an open page keeps its menu, says what to check and reconnects by itself. Without a code, old browsers that
   support AppCache may also open it while the Mac is off.
@@ -123,7 +123,7 @@ The captured picture is lent to the graphics chip for reading only, and copied f
 Light, Medium and Strong are further apart, and the TV shows a short notice after every change. If WebGL does not start on a TV, its report now includes the reason.
 
 ## Updates (2.12)
-`Sources/Updater.swift` follows GitHub's link to the newest release about once a day (`updateCheck`) and compares the version in it. A newer one is offered once in a message (`updateAsked`), never while casting,
+`Sources/Updater.swift` follows GitHub's link to the newest release when the app opens and every half hour (`updateCheck`) and compares the version in it. A newer one is offered once in a message (`updateAsked`), never while casting,
 and then stays in the window and menus. Since 2.17 it installs them too, see below. Checks: `tests/update.sh`.
 
 ## Sound on slow connections (2.12)
@@ -205,3 +205,11 @@ Where the app can't replace itself (opened from the disk image, or no right to c
 ## Matching number (2.18)
 A new device shows a random number from 10 to 99, and the Mac shows the same number beside Allow (`Ask.number`). No two waiting requests share one. It tells the person which device is asking; it opens nothing and is no secret.
 The typed code sits behind **Use a code instead**, for when nobody is at the Mac. **Also accept a typed code** turns it off. Its limits are the same as before. Checks: `node tests/security.js APP`.
+
+## A quality for each TV (2.19)
+Each viewer of smooth video has its own `Film`: a video encoder in `Pipeline`, a buffer and a step of the ladder, all chosen by that viewer's own `Health`. There are at most four (`mostFilms`); more TVs join the film nearest to them in quality, and there the slowest decides. A film rests 5 s after its last request and ends after a minute.
+Picture sizes are numbered across all films, and a player that comes from another film is told to start afresh (409). Quick pictures also follow each TV's own step. Capture, sound and the viewing angle are still done once for all. Checks: `node tests/two_tvs.js APP smooth|quick`.
+
+## Asking before an update (2.19)
+Before it closes, TellyBeam asks "Quit TellyBeam and update?", unless the person just agreed to that in the message about the new version. **Later** keeps the download: it asks once more after the cast, and installs it at quit.
+The new version closes the copy it replaced by itself (`OldSelf`: the same place on disk, or the process named by `--replaces`). Before, it asked the person which copy to keep, because the old one was still closing or still listed by macOS.

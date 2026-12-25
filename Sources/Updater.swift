@@ -2,6 +2,25 @@ import AppKit
 import CryptoKit
 import Security
 
+/// The copy of TellyBeam that this one replaces. After an update it can still be closing, or macOS still lists it for a moment: that is no reason to ask anybody.
+enum OldSelf {
+    static func alive(_ a: NSRunningApplication) -> Bool { !a.isTerminated && (kill(a.processIdentifier, 0) == 0 || errno == EPERM) }
+    /// Other copies that are really open.
+    @MainActor static func others() -> [NSRunningApplication] {
+        NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "").filter { $0 != .current && alive($0) }
+    }
+    /// Closes, without a question, the copy that ran from this same place or that said it would open this one. macOS never opens the same app twice by itself.
+    @MainActor static func close(_ args: [String]) {
+        let pid = args.firstIndex(of: "--replaces").flatMap { $0 + 1 < args.count ? pid_t(args[$0 + 1]) : nil }, here = Bundle.main.bundleURL.standardizedFileURL.path
+        let old = others().filter { $0.processIdentifier == pid || $0.bundleURL?.standardizedFileURL.path == here }
+        guard !old.isEmpty else { return }
+        func wait(_ s: Double) { let end = Date(timeIntervalSinceNow: s); while old.contains(where: alive), Date() < end { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1)) } }
+        old.forEach { $0.terminate() }; wait(10)
+        for a in old where alive(a) { logLine("Update: the old version did not close, so it was ended"); a.forceTerminate() }
+        wait(3)
+    }
+}
+
 /// Finds new versions on GitHub and installs them after a click. What is trusted is the GitHub release: the download has to match
 /// the checksum published beside it. No key is needed, so nothing is lost with this Mac's certificate.
 enum Update {
@@ -99,7 +118,7 @@ enum Update {
     /// Opens the app again as soon as this process has ended. -n: else macOS may show another copy that is open instead.
     static func reopenAfterQuit(_ extra: [String] = []) {
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", "n=0; while kill -0 \"$1\" 2>/dev/null && [ $n -lt 150 ]; do sleep 0.2; n=$((n+1)); done; shift; exec /usr/bin/open -n \"$@\"", "sh", "\(getpid())", Bundle.main.bundlePath] + extra
+        p.arguments = ["-c", "n=0; while kill -0 \"$1\" 2>/dev/null && [ $n -lt 150 ]; do sleep 0.2; n=$((n+1)); done; shift; exec /usr/bin/open -n \"$@\"", "sh", "\(getpid())", Bundle.main.bundlePath] + (extra.isEmpty ? ["--args", "--replaces", "\(getpid())"] : extra)
         try? p.run()
     }
 
@@ -147,7 +166,7 @@ enum Update {
         didSet { UserDefaults.standard.set(automatic, forKey: "autoUpdate"); if automatic { checkIfDue() } }
     }
     private let model: Model
-    private var timer: Timer?, ready: Update.Ready?
+    private var timer: Timer?, ready: Update.Ready?, putOff = false      // putOff: Later was chosen because of a cast
     /// Set when the person quits: a waiting update is then installed without opening the app again.
     var quitting = false
     init(_ m: Model, pretend: Update.Release? = nil, step s: Step = .none) { model = m; if let pretend { found = pretend; step = s } }      // pretend: for pictures of the window
@@ -156,13 +175,14 @@ enum Update {
         if let k = UserDefaults.standard.stringArray(forKey: "updateFound"), k.count == 2, let page = URL(string: k[1]) {
             found = Update.newer(k[0], than: Update.version) ? .init(version: k[0], page: page) : nil
         }
-        checkIfDue()
-        timer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in MainActor.assumeIsolated { self.checkIfDue() } }
+        checkIfDue(300)
+        timer = Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { _ in MainActor.assumeIsolated { self.checkIfDue() } }
     }
 
-    private func checkIfDue() {
+    /// When TellyBeam opens and every half hour after that. It is one small question to GitHub, without anything about this Mac.
+    private func checkIfDue(_ least: Double = 1500) {
         let last = UserDefaults.standard.object(forKey: "updateCheck") as? Date ?? .distantPast
-        if automatic, step == .none, abs(last.timeIntervalSinceNow) > 20 * 3600 { check(byHand: false) }
+        if automatic, step == .none, abs(last.timeIntervalSinceNow) > least { check(byHand: false) }
     }
 
     private func look() async throws {
@@ -188,10 +208,10 @@ enum Update {
         }
     }
 
-    /// Runs when no cast is going on. Installs what was waiting; else asks once for each version. After that the window and the menus keep showing it.
+    /// Runs when no cast is going on. Asks again about an update that was put off because of the cast; else asks once for each version. After that the window and the menus keep showing it.
     func whenFree() {
         guard model.state == .idle, !quitting else { return }
-        if step == .waiting { return install() }
+        if step == .waiting { if putOff { putOff = false; confirm() }; return }
         guard step == .none, let r = found, UserDefaults.standard.string(forKey: "updateAsked") != r.version else { return }
         ask()
     }
@@ -201,18 +221,19 @@ enum Update {
         UserDefaults.standard.set(r.version, forKey: "updateAsked")
         let a = NSAlert()
         a.messageText = "TellyBeam \(r.version) is available"
-        a.informativeText = "You have \(Update.version). TellyBeam downloads the update from GitHub, then closes and opens again."
-        a.addButton(withTitle: "Update"); a.addButton(withTitle: "Later"); a.addButton(withTitle: "What's New")
+        a.informativeText = "You have \(Update.version). TellyBeam downloads the update, quits, installs it and opens again by itself."
+        a.addButton(withTitle: "Update and Reopen"); a.addButton(withTitle: "Later"); a.addButton(withTitle: "What's New")
         NSApp.activate()
         switch a.runModal() {
-        case .alertFirstButtonReturn: update()
+        case .alertFirstButtonReturn: update(agreed: true)
         case .alertThirdButtonReturn: openPage()
         default: break
         }
     }
 
     /// The one click. Looks again first, as an even newer version may be out by now.
-    func update() {
+    func update(agreed: Bool = false) {
+        if step == .waiting { return confirm() }
         guard step == .none, !busy else { return }
         if let why = Update.blocked() { return byHand(why) }
         step = .loading; busy = true
@@ -226,13 +247,26 @@ enum Update {
                 logLine("Update: \(r.version) matches its checksum")
                 guard Update.keepsPermission(new) || goAhead() else { Update.discard(new); step = .none; return }
                 ready = new
-                if model.state == .idle { install() } else { step = .waiting }
+                step = .waiting
+                if agreed, model.state == .idle { install() } else { confirm() }
             } catch {
                 step = .none
                 logLine("Update: \(error.localizedDescription)")
                 say("Couldn't update TellyBeam", error.localizedDescription + "\n\nYou still have version \(Update.version).")
             }
         }
+    }
+
+    /// Always asks before TellyBeam closes, unless the person has just agreed to exactly that.
+    private func confirm() {
+        guard let r = ready, step == .waiting else { return }
+        let casting = model.state != .idle, a = NSAlert()
+        a.messageText = "Quit TellyBeam and update?"
+        a.informativeText = "TellyBeam \(r.version) is downloaded. TellyBeam quits, installs it and opens again by itself." + (casting ? " This stops casting, so start it again afterwards." : "")
+        a.addButton(withTitle: "Quit and Update"); a.addButton(withTitle: "Later")
+        NSApp.activate()
+        guard a.runModal() == .alertFirstButtonReturn else { putOff = casting; return }
+        Task { quitting = true; if model.state != .idle { await model.stop() }; install() }
     }
 
     private func goAhead() -> Bool {
@@ -252,9 +286,9 @@ enum Update {
             ready = nil
             logLine("Update: \(r.version) installed")
             Update.reopenAfterQuit()
-            NSApp.terminate(nil)
+            RunLoop.main.perform { MainActor.assumeIsolated { NSApp.terminate(nil) } }      // not from inside a task: quitting may have to wait for one
         } catch {
-            Update.discard(r); ready = nil; step = .none
+            Update.discard(r); ready = nil; step = .none; quitting = false
             logLine("Update: could not replace the app, \(error.localizedDescription)")
             byHand("macOS didn't let TellyBeam replace itself.")
         }

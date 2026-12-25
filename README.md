@@ -62,7 +62,7 @@ TellyBeam keeps checking how well the TV keeps up, and moves between these steps
 - **Text stays sharp.** A still page keeps its detail and gives up smoothness instead. In quick mode, the picture sharpens as soon as it stops moving.
 - **It always aims for the top.** As soon as your network has room, usually within half a minute, it goes straight back to the best picture, without restarting the video.
 - **Only a real reason lowers it.** A sound gap or a busy moment on a fast network doesn't cost you the 1080p picture.
-- **With more than one TV,** the slowest one decides the quality.
+- **With more than one TV,** each gets its own resolution and bit rate, for up to four TVs at a time in Smooth. Any more share one.
 
 ## Privacy and security
 
@@ -70,7 +70,7 @@ TellyBeam keeps checking how well the TV keeps up, and moves between these steps
 - **See who is connected.** The Mac lists every device. **Disconnect** cuts one off at once, and **Remove** makes it ask again.
 - **Each TV has its own key.** The Mac stores only a fingerprint of it, and a copied key is refused while the real TV is watching.
 - **Closed to outsiders.** Guessing the code stops after a few tries, and other websites and addresses outside your network are refused.
-- **It stays at home.** The picture never goes through the internet, and there is no account. The only outside contact is the daily check for updates, which you can turn off.
+- **It stays at home.** The picture never goes through the internet, and there is no account. The only outside contact is the check for updates every half hour, which you can turn off.
 
 **What it doesn't protect:** the stream is not encrypted, because TV browsers refuse the kind of certificate a home app can make for itself. Someone who can listen in on your network could see the picture or copy a key, so use a network you trust. The Mac's name is visible to devices on your network while you cast. The options under **Other Ways to Cast** don't use the code or Allow.
 
@@ -91,7 +91,7 @@ curl -fsSL https://raw.githubusercontent.com/tahmidxp96/tellybeam/main/install.s
 
 [The script](install.sh) checks that the download is complete and undamaged. macOS doesn't show its "can't check the app" message for files downloaded this way, so read the script first if you want to know what it does.
 
-**Updates:** TellyBeam checks GitHub once a day and tells you when there is a new version. Click **Update**: it downloads the new version from this page's releases, compares it with the checksum published there, replaces itself and opens again. If you are casting, it waits until you stop. Turn the check off with **TellyBeam → Check for Updates Automatically**. Versions before 2.17 are replaced by hand once, as in the first install.
+**Updates:** TellyBeam checks GitHub when it opens and every half hour, and tells you when there is a new version. Click **Update**: it downloads the new version from this page's releases and compares it with the checksum published there. Then it asks before it quits, installs the update and opens again. Choose **Later** and it installs when you quit. Turn the check off with **TellyBeam → Check for Updates Automatically**. Versions before 2.17 are replaced by hand once, as in the first install.
 
 When you first cast, macOS asks for **Screen Recording** permission. Allow it, then reopen TellyBeam.
 
@@ -107,7 +107,7 @@ flowchart LR
   E -->|speed and stalls| B
 ```
 
-The Mac serves one web page on your own network and the TV opens it. The picture never goes through the internet. The only outside contact is the daily check for updates on GitHub. [ENGINEERING.md](ENGINEERING.md) has the details.
+The Mac serves one web page on your own network and the TV opens it. The picture never goes through the internet. The only outside contact is the check for updates on GitHub. [ENGINEERING.md](ENGINEERING.md) has the details.
 
 ## Good to know
 

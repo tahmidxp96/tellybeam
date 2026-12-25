@@ -155,7 +155,7 @@ final class DLNASession: CastSession {
         guard let ip = Net.localIP(toward: tv.host) else { throw CastError("No network route to the TV.") }
         pipeline.onChunk = { [server] in server.send($0) }
         pipeline.onFailure = { [weak self] in self?.onEnded?($0) }
-        server.onJoin = { [weak pipeline] in pipeline?.requestKeyframe() }
+        server.onJoin = { [weak pipeline] in pipeline?.requestKeyframe(0) }
         try await server.start()
         try await pipeline.start()
         let url = "http://\(ip):\(server.port)\(server.path)"

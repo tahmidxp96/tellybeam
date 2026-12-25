@@ -51,11 +51,25 @@ ok "opened by macOS: updates and opens again" "$(tail -1 "$T/said"), $V" "up to 
 C="$T/c"; mkdir "$C"; sed -e "s|https://github.com/tahmidxp96/tellybeam/releases/latest|$F/good/latest|" -e 's/Update.keepsPermission(new) || goAhead()/true/' -e 's/a\.runModal()/silent(a)/' -e 's/NSApp\.activate()//' -e 's/NSWorkspace\.shared\.open(r\.page)/out("PAGE")/' -e 's/Update\.reopenAfterQuit()/out("reopen")/' Sources/Updater.swift > "$C/Updater.swift"
 if grep -q 'runModal\|NSWorkspace\|NSApp.activate' "$C/Updater.swift"; then ok "the button test shows nothing on the screen" no yes; fi; cp tests/check_updater.swift "$C/main.swift"
 if swiftc -O -swift-version 5 -suppress-warnings "$C/Updater.swift" "$C/main.swift" -o "$C/app"; then
-for how in idle stop quit; do rm -rf "$T/apps"; mkdir -p "$T/apps/TellyBeam.app/Contents/MacOS"; cp "$C/app" "$T/apps/TellyBeam.app/Contents/MacOS/TellyBeam"
-  printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>local.tellybeam.check</string><key>CFBundleExecutable</key><string>TellyBeam</string><key>CFBundleShortVersionString</key><string>%s</string><key>LSUIElement</key><true/></dict></plist>' "$NOW" > "$T/apps/TellyBeam.app/Contents/Info.plist"
-  codesign --force --sign - "$T/apps/TellyBeam.app" 2>/dev/null; R=$("$T/apps/TellyBeam.app/Contents/MacOS/TellyBeam" $how 2>/dev/null | tr '\n' ' '); state
-  case $how in idle) W1="installed reopen ";; stop) W1="waiting still $NOW installed reopen ";; quit) W1="waiting still $NOW installed at quit ";; esac
-  ok "the button, $how" "$R$V" "${W1}2.100"; done
+stand() { rm -rf "$1"; mkdir -p "$1/TellyBeam.app/Contents/MacOS"; cp "$C/app" "$1/TellyBeam.app/Contents/MacOS/TellyBeam"
+  printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>local.tellybeam.check</string><key>CFBundleExecutable</key><string>TellyBeam</string><key>CFBundleShortVersionString</key><string>%s</string><key>LSUIElement</key><true/></dict></plist>' "$NOW" > "$1/TellyBeam.app/Contents/Info.plist"
+  codesign --force --sign - "$1/TellyBeam.app" 2>/dev/null; }
+press() { stand "$T/apps"; R=$("$T/apps/TellyBeam.app/Contents/MacOS/TellyBeam" $2 $3 2>/dev/null | tr '\n' ' '); state; ok "the button: $1" "$R$V" "$4"; }
+Q="ASK:Quit TellyBeam and update?"
+press "agreed in the message, so no second question" agreed n "installed reopen 2.100"
+press "in the window, asks before it closes" idle y "$Q=y installed reopen 2.100"
+press "Later leaves everything" idle n "$Q=n too slow $NOW"
+press "while casting, Quit and Update stops the cast first" now y "$Q=y stopped installed reopen 2.100"
+press "Later while casting asks again after the cast" stop ny "$Q=n still $NOW $Q=y installed reopen 2.100"
+press "Later, then quitting installs it" quit n "$Q=n still $NOW installed at quit 2.100"
+# The new version closes the old one by itself, without a question.
+stand "$T/o1"; stand "$T/o2"
+for x in "o1 stay" "o2 stuck"; do set -- $x; open -n -g -j "$T/$1/TellyBeam.app" --args $2; done; sleep 1.5
+ok "two old copies are open" "$(pgrep -f "$T/o[12]/TellyBeam.app" | wc -l | tr -d ' ')" 2
+for x in o1 o2; do open -n -g -j "$T/$x/TellyBeam.app" --args new "$T/$x.txt"; done
+sleep 2; ok "an old copy closes at once" "$(cat "$T/o1.txt" 2>/dev/null)" "others 0"
+i=0; while [ $i -lt 75 ] && [ ! -s "$T/o2.txt" ]; do sleep 0.2; i=$((i+1)); done; ok "a stuck one is ended" "$(cat "$T/o2.txt" 2>/dev/null)" "others 0"
+pkill -f "$T/o[12]/TellyBeam.app"
 else ok "the button compiles" no yes; fi; defaults delete local.tellybeam.check 2>/dev/null
 kill $W; wait $W 2>/dev/null
 ok "no connection" "$(try same | cut -c1-6)" "failed"

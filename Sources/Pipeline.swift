@@ -30,7 +30,7 @@ final class Pipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     struct VideoFrame { let avcc: [UInt8], key: Bool, time: Double, sps: [UInt8], pps: [UInt8] }
     var onChunk: ((TSChunk) -> Void)?
     // Raw outputs, used by the browser viewer instead of the transport stream.
-    var onVideo: ((VideoFrame) -> Void)?
+    var onVideo: ((Int, VideoFrame) -> Void)?       // with the number of its stream
     var onAudio: (([UInt8], Double) -> Void)?
     var onCapture: ((CVPixelBuffer) -> Void)?           // the moment the screen changes
     var onPicture: ((CVPixelBuffer, Bool) -> Void)?     // with whether it changed
@@ -44,14 +44,20 @@ final class Pipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     private let muxer: TSMuxer
     private var stream: SCStream?, config: SCStreamConfiguration?
     private var cursorOn = true, content: CGRect?       // where the screen lies in the picture
-    private var vt: VTCompressionSession?
+    /// One H.264 stream. The web page has one for each TV, everything else has only number 0.
+    private final class Encoder {
+        var s: StreamSettings, vt: VTCompressionSession?
+        var on = true, wantKey = true, step = 1, frameIndex: Int64 = 0
+        var encodedAt = 0.0, sentAt = 0.0, error: OSStatus = 0     // to notice an encoder that has died
+        init(_ s: StreamSettings) { self.s = s }
+        deinit { if let vt { VTCompressionSessionInvalidate(vt) } }
+    }
+    private var encoders: [Int: Encoder] = [:]      // on q
     private var latest: CVPixelBuffer?, shown: CVPixelBuffer?
     private var timer: DispatchSourceTimer?
     private var toneTimer: DispatchSourceTimer?
-    private var frameIndex: Int64 = 0
-    private var wantKey = true, videoOn = true, ticks = 0, step = 1, fresh = 0
+    private var ticks = 0, fresh = 0
     private var stopped = false
-    private var encodedAt = 0.0, sentAt = 0.0, encodeError: OSStatus = 0     // to notice an encoder that has died
     private let t0 = CACurrentMediaTime() - 1   // 1 s of headroom keeps timestamps positive
 
     // audio state (audioQ only)
@@ -93,38 +99,41 @@ final class Pipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     /// The film time of a moment, as used for the labels of video and sound.
     func film(_ uptime: Double) -> Double { uptime - t0 }
 
-    func requestKeyframe() { q.async { self.wantKey = true } }
+    func requestKeyframe(_ id: Int) { q.async { self.encoders[id]?.wantKey = true } }
 
     /// Pauses only the H.264 work, for when nobody is watching the video.
-    func setVideo(_ on: Bool) { q.async { self.videoOn = on; if on { self.wantKey = true; self.encodedAt = CACurrentMediaTime() } } }
+    func setVideo(_ id: Int, _ on: Bool) { q.async { guard let e = self.encoders[id] else { return }; e.on = on; if on { e.wantKey = true; e.encodedAt = CACurrentMediaTime() } } }
+
+    /// Ends one stream.
+    func dropVideo(_ id: Int) { q.async { self.encoders[id] = nil } }
 
     /// How many pictures really changed since the last call; macOS sends none while the screen is still.
     func takeChanges() -> Int { q.sync { defer { fresh = 0 }; return fresh } }
 
-    /// Changes picture size and rate while running. A new size starts a new encoder.
-    func setQuality(_ n: Quality) {
+    /// Changes picture size and rate of one stream while running, or starts that stream, switched off at first. A new size starts a new encoder.
+    func setQuality(_ id: Int, _ n: Quality) {
         q.async {
-            guard !self.stopped, let old = self.vt else { return }
-            let resize = n.width != self.s.width || n.height != self.s.height
-            let before = self.s
-            self.step = max(1, self.s.fps / n.fps)
-            (self.s.width, self.s.height, self.s.bitrate, self.s.keyframeSeconds) = (n.width, n.height, n.bitrate, n.keySeconds)
-            if resize {
-                VTCompressionSessionCompleteFrames(old, untilPresentationTimeStamp: .invalid)
-                do { try self.makeEncoder(); VTCompressionSessionInvalidate(old) } catch { self.s = before }
-            } else { self.tune(old) }
-            self.wantKey = true
+            guard !self.stopped else { return }
+            let known = self.encoders[id], e = known ?? Encoder(self.s), before = e.s, old = e.vt
+            e.step = max(1, self.s.fps / n.fps)
+            (e.s.width, e.s.height, e.s.bitrate, e.s.keyframeSeconds) = (n.width, n.height, n.bitrate, n.keySeconds)
+            if known == nil { e.on = false; self.encoders[id] = e }
+            if let old, n.width == before.width, n.height == before.height { self.tune(old, e.s) } else {
+                if let old { VTCompressionSessionCompleteFrames(old, untilPresentationTimeStamp: .invalid) }
+                do { try self.makeEncoder(e); if let old { VTCompressionSessionInvalidate(old) } } catch { e.s = before; logLine("Video stream \(id): \(error.localizedDescription)") }
+            }
+            e.wantKey = true
         }
     }
 
-    private func tune(_ session: VTCompressionSession) {
+    private func tune(_ session: VTCompressionSession, _ s: StreamSettings) {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: (s.bitrate * 8 / 10) as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [s.bitrate / 8, 1] as CFArray)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: s.keyframeSeconds as CFNumber)
     }
 
     func start() async throws {
-        try makeEncoder()
+        if onVideo == nil { let e = Encoder(s); try makeEncoder(e); q.sync { encoders[0] = e } }      // the web page asks for its streams itself
         if s.testPattern { startTestPattern() } else { try await startCapture() }
         q.async {
             guard !self.stopped else { return }
@@ -143,8 +152,7 @@ final class Pipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             toneTimer?.cancel(); toneTimer = nil
         }
         if let st = q.sync(execute: { () -> SCStream? in defer { stream = nil }; return stream }) { try? await st.stopCapture() }
-        if let vt { VTCompressionSessionInvalidate(vt) }
-        vt = nil
+        q.sync { encoders = [:] }
     }
 
     // MARK: capture
@@ -242,7 +250,8 @@ final class Pipeline: NSObject, SCStreamOutput, SCStreamDelegate {
 
     // MARK: video
 
-    private func makeEncoder() throws {
+    private func makeEncoder(_ e: Encoder) throws {
+        let s = e.s
         var session: VTCompressionSession?
         VTCompressionSessionCreate(allocator: nil, width: Int32(s.width), height: Int32(s.height),
                                    codecType: kCMVideoCodecType_H264, encoderSpecification: nil,
@@ -264,43 +273,47 @@ final class Pipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         ]
         for (k, v) in props { VTSessionSetProperty(session, key: k, value: v as CFTypeRef) }
         VTCompressionSessionPrepareToEncodeFrames(session)
-        vt = session
+        e.vt = session
     }
 
     /// Fixed frame clock: re-sends the last picture when nothing on screen changes.
     private func tick() {
-        guard !stopped, let pb = latest, let vt else { return }
+        guard !stopped, let pb = latest else { return }
         onPicture?(pb, shown !== pb)
         shown = pb
         ticks += 1
-        guard videoOn, ticks % step == 0 else { return }
+        for (id, e) in encoders where e.on && ticks % e.step == 0 { encode(pb, id, e) }
+    }
+
+    private func encode(_ pb: CVPixelBuffer, _ id: Int, _ e: Encoder) {
+        guard let vt = e.vt else { return }
         let clock = CACurrentMediaTime()
-        if s.breakEncoder, ticks > 240 { s.breakEncoder = false; VTCompressionSessionInvalidate(vt) }     // test
-        if encodedAt == 0 || clock - sentAt > 1 { encodedAt = clock }      // just started, or the Mac slept
-        sentAt = clock
-        if clock - encodedAt > 1.5 {
-            logLine("The video encoder stopped (\(encodeError)). Starting a new one.")
-            encodedAt = clock; encodeError = 0; wantKey = true
-            do { try makeEncoder(); VTCompressionSessionInvalidate(vt) } catch { logLine("\(error)") }
+        if self.s.breakEncoder, ticks > 240 { self.s.breakEncoder = false; VTCompressionSessionInvalidate(vt) }     // test
+        if e.encodedAt == 0 || clock - e.sentAt > 1 { e.encodedAt = clock }      // just started, or the Mac slept
+        e.sentAt = clock
+        if clock - e.encodedAt > 1.5 {
+            logLine("The video encoder stopped (\(e.error)). Starting a new one.")
+            e.encodedAt = clock; e.error = 0; e.wantKey = true
+            do { try makeEncoder(e); VTCompressionSessionInvalidate(vt) } catch { logLine("\(error)") }
             return
         }
         let now = CACurrentMediaTime() - t0
         // Pictures reach us about 0.03 s after they were on screen; the label must match the sound's.
         let ideal = Int64((now - (onVideo == nil ? 0.1 : 0.03)) * Double(s.fps))
-        frameIndex = onVideo == nil ? max(frameIndex + 1, ideal) : ideal - frameIndex - Int64(step) > 2 ? ideal : frameIndex + Int64(step)
-        let pts = CMTime(value: frameIndex, timescale: CMTimeScale(s.fps))
-        let opts = wantKey ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
-        wantKey = false
+        e.frameIndex = onVideo == nil ? max(e.frameIndex + 1, ideal) : ideal - e.frameIndex - Int64(e.step) > 2 ? ideal : e.frameIndex + Int64(e.step)
+        let pts = CMTime(value: e.frameIndex, timescale: CMTimeScale(s.fps))
+        let opts = e.wantKey ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
+        e.wantKey = false
         let status = VTCompressionSessionEncodeFrame(vt, imageBuffer: pb, presentationTimeStamp: pts, duration: .invalid,
-                                        frameProperties: opts, infoFlagsOut: nil) { [weak self] status, _, sb in
-            guard let self else { return }
-            guard status == noErr, let sb else { self.q.async { if status != noErr { self.encodeError = status } }; return }
-            self.q.async { self.encodedAt = CACurrentMediaTime(); self.muxVideo(sb) }
+                                        frameProperties: opts, infoFlagsOut: nil) { [weak self, weak e] status, _, sb in
+            guard let self, let e else { return }
+            guard status == noErr, let sb else { self.q.async { if status != noErr { e.error = status } }; return }
+            self.q.async { e.encodedAt = CACurrentMediaTime(); self.muxVideo(sb, id) }
         }
-        if status != noErr { encodeError = status }
+        if status != noErr { e.error = status }
     }
 
-    private func muxVideo(_ sb: CMSampleBuffer) {
+    private func muxVideo(_ sb: CMSampleBuffer, _ id: Int) {
         guard !stopped, let block = sb.dataBuffer, let fmt = sb.formatDescription else { return }
         let att = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]]
         let key = !(att?.first?[kCMSampleAttachmentKey_NotSync] as? Bool ?? false)
@@ -316,7 +329,7 @@ final class Pipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                 if let p { sets[i] = Array(UnsafeBufferPointer(start: p, count: n)) }
             }
             guard sets[0].count > 3, !sets[1].isEmpty else { return }
-            return onVideo(VideoFrame(avcc: raw, key: key, time: sb.presentationTimeStamp.seconds, sps: sets[0], pps: sets[1]))
+            return onVideo(id, VideoFrame(avcc: raw, key: key, time: sb.presentationTimeStamp.seconds, sps: sets[0], pps: sets[1]))
         }
 
         var au: [UInt8] = [0, 0, 0, 1, 0x09, 0xF0]

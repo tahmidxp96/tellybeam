@@ -18,21 +18,38 @@ final class BrowserSession: CastSession {
     private var listener: NWListener?
     private var viewers: [ObjectIdentifier: Viewer] = [:]
     // The viewer asks for each piece, so a slow one skips ahead instead of falling further behind.
-    private var ring: [(seq: Int, key: Bool, video: Bool, time: Double, data: [UInt8])] = []
-    private var nextSeq = 1, latest: Pipeline.VideoFrame?
+    /// The smooth video of one TV, with a picture size and speed of its own.
+    private final class Film {
+        let id: Int
+        var ring: [(seq: Int, key: Bool, video: Bool, time: Double, data: [UInt8])] = []
+        var nextSeq = 1, latest: Pipeline.VideoFrame?, quality: Quality
+        var sizeSeq = 0, size = 0, sizeBefore = 0, sps: [UInt8] = []      // pieces before sizeSeq have another picture size
+        var on = false, lastSegment = Date(), started: Set<String> = []     // the viewers that began with this film
+        init(_ id: Int, _ q: Quality) { self.id = id; quality = q }
+        func add(key: Bool, video: Bool, _ time: Double, _ d: [UInt8]) {
+            ring.append((nextSeq, key, video, time, d))
+            nextSeq += 1
+            if ring.count > 600 { ring.removeFirst(100) }
+        }
+    }
+    /// Each costs this Mac one video encoder. Any more TVs share one, and there the slowest decides.
+    static let mostFilms = CommandLine.arguments.firstIndex(of: "--films").flatMap { Int(CommandLine.arguments.dropFirst($0 + 1).first ?? "") } ?? 4      // the option is for tests
+    private var films: [Int: Film] = [:], filmOf: [String: Int] = [:], lastFilm = 0, lastSize = 0
     private var waitingSegments: [Wait] = [], waitingPictures: [(v: Viewer, delay: Double, id: String, since: Double)] = []
     private var badTries: [String: Set<String>] = [:]
     private var mp4 = FMP4()
     private var lastAudio = Date.distantPast
-    private var jpegBusy = false, askedPicture = 0.0
-    private var dirty = true, sharpened = false, changeAt = 0.0, loudAt = 0.0
+    /// Single pictures for one TV without WebSocket.
+    private final class Stills { var busy = false, asked = 0.0, dirty = true, sharpened = false, jpegs: [(n: Int, time: Double, sharp: Bool, data: Data)] = [] }
+    private var stills: [String: Stills] = [:]
+    private var changeAt = 0.0, loudAt = 0.0
     private var trips: [String: (sentAt: Double, sharp: Bool, total: Double, count: Int)] = [:], behind: [String: Double] = [:]
-    private var jpegs: [(n: Int, time: Double, sharp: Bool, data: Data)] = [], jpegCount = 0, served: [String: Int] = [:]
-    private var lastSegment = Date(), videoOn = true
+    private var jpegCount = 0, served: [String: Int] = [:]
     private var lastViewer = Date.distantPast, status = ""
     var onStatus: ((String) -> Void)?
-    private var health: [String: Health] = [:], quality = Quality.ladder[1], pictureLevel = 1
-    private var sizeSeq = 0, sizeID = 1, sps: [UInt8] = []      // pieces before sizeSeq have another picture size
+    private var health: [String: Health] = [:], pictureSaid: [String: Int] = [:]
+    /// The step of quick pictures for one TV.
+    private func pictureLevel(_ ip: String) -> Int { health[ip]?.picture ?? 1 }
     private var lastPicture = 0.0
     private var still = false, changedAt = 0.0, otherSince: Double?
 
@@ -105,7 +122,7 @@ final class BrowserSession: CastSession {
     private func drop(_ id: String) {
         let ip = inUse.removeValue(forKey: id)?.ip
         for (k, v) in viewers where v.device == id { links[k] = nil; v.c.forceCancel() }
-        if let ip { seenAt[ip] = nil; health[ip] = nil; autoOn.remove(ip); angleCan[ip] = nil; lightFor.remove(ip); soundSent[ip] = nil }
+        if let ip { seenAt[ip] = nil; health[ip] = nil; autoOn.remove(ip); angleCan[ip] = nil; lightFor.remove(ip); soundSent[ip] = nil; filmOf[ip] = nil; stills[ip] = nil }
         if inUse.isEmpty, !status.isEmpty { status = ""; onStatus?("") }
         logLine("Device cut off"); adapt(); sharePointer()
     }
@@ -222,7 +239,7 @@ final class BrowserSession: CastSession {
     }
 
     func start() async throws {
-        pipeline.onVideo = { [weak self] f in self?.q.async { self?.video(f) } }
+        pipeline.onVideo = { [weak self] id, f in self?.q.async { self?.video(id, f) } }
         pipeline.onAudio = { [weak self] aac, t in self?.q.async { self?.audio(aac, t) } }
         pipeline.onPicture = { [weak self] pb, new in self?.q.async { self?.picture(pb, new) } }
         pipeline.onCapture = { [weak self] pb in self?.q.async { self?.captured(pb) } }
@@ -383,14 +400,14 @@ final class BrowserSession: CastSession {
             reply(v, "204 No Content", "text/plain", "")
         case "hi":
             let h = health[ip], now = ProcessInfo.processInfo.systemUptime
-            let p = Quality.pictures[pictureLevel]
+            let level = pictureLevel(ip), p = Quality.pictures[level], quality = filmOf[ip].flatMap { films[$0]?.quality } ?? Quality.at(h?.level ?? 1, still: still)
             let info: [String: Any] = ["v": pageVersion, "sound": settings.audio, "live": now - lastPicture < 3,
                                        "tip": h.map { Advice.tip($0, Advice.radio()) } ?? "",
                                        "why": h.map { "\($0.limit)" } ?? "none",
                                        "new": newVersion, "mac": Self.macID, "macName": Self.macName,
                                        "ext": settings.extended, "angle": angleNews(ip),
                                        "late": behind[ip].map { ($0 + 0.02) } ?? 0,
-                                       "q": h?.quick == true ? "\(p.width * 9 / 16)p while moving, \(Quality.sharp(pictureLevel).width * 9 / 16)p when still" : quality.text,
+                                       "q": h?.quick == true ? "\(p.width * 9 / 16)p while moving, \(Quality.sharp(level).width * 9 / 16)p when still" : quality.text,
                                        "net": Int((h?.kbps ?? 0) / 1000),
                                        "app": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "",
                                        "cpu": cpu(), "enc": quality.text,
@@ -408,22 +425,24 @@ final class BrowserSession: CastSession {
                 .replacingOccurrences(of: "@P@", with: webPorts.map { String($0) }.joined(separator: ","))
             reply(v, "200 OK", "text/html; charset=utf-8", Data(page.utf8), store: true)
         case "seg":
-            lastSegment = Date()
-            if !videoOn { health[ip]?.starting(); adapt(); videoOn = true; ring = []; pipeline.setVideo(true) }
+            let f = film(ip)
+            f.lastSegment = Date()
+            if !f.on { health[ip]?.starting(); adapt(); f.on = true; f.ring = []; pipeline.setVideo(f.id, true) }
             let args = (target.count > 1 ? target[1] : "").split(separator: "&").map(String.init)
             if args.first == "0" { pieces[ip] = nil } else { pieceLanded(ip) }
             func arg(_ k: String) -> String? { args.first { $0.hasPrefix(k + "=") }.map { String($0.dropFirst(k.count + 1)) } }
             waitingSegments.append(Wait(v: v, ip: ip, from: args.first.flatMap { Int($0) } ?? 0, base: arg("b").flatMap(Double.init) ?? 0,
                                         frames: min(max(arg("n").flatMap { Int($0) } ?? 3, 1), 60), size: arg("z").flatMap { Int($0) }, sound: arg("a") != "0",
                                         whole: arg("k") == "1", split: arg("s") == "1", shift: min(max((arg("o").flatMap(Double.init) ?? 0) / 1000, -0.4), 0.4)))
-            serveSegments()
+            serveSegments(f)
         case "frame":
             // The viewer asks for pictures as old as its sound, so that the two match.
             let a = (target.count > 1 ? target[1] : "").split(separator: "&").map(String.init)
             func f(_ k: String) -> String? { a.first { $0.hasPrefix(k + "=") }.map { String($0.dropFirst(k.count + 1).prefix(12)) } }
             let now = ProcessInfo.processInfo.systemUptime, id = f("id") ?? ip
-            if now - askedPicture > 2, dirty { jpegs = [] }     // out of date
-            askedPicture = now
+            let mine = stills[ip] ?? Stills(); stills[ip] = mine
+            if now - mine.asked > 2, mine.dirty { mine.jpegs = [] }     // out of date
+            mine.asked = now
             // The next request means the last picture is on the TV.
             if var t = trips[id], t.sentAt > 0 {
                 if !t.sharp { t.total += min(now - t.sentAt, 1); t.count += 1 }
@@ -549,7 +568,7 @@ final class BrowserSession: CastSession {
             if note == "auto: off" { autoOn.remove(ip) } else { autoOn.insert(ip); show("TV connected. Auto. " + (note == "auto: quick" ? "Quick mode." : "Smooth video.")) }
         }
         let a = autoOn.contains(ip) ? "Auto. " : ""
-        if note.hasPrefix("way "), let at = after("at"), let f = latest {
+        if note.hasPrefix("way "), let at = after("at"), let f = filmOf[ip].flatMap({ films[$0] })?.latest {
             let behind = max(0, f.time - at)
             let d = (words.firstIndex(of: "dropped").map { words[$0 + 1] } ?? "").split(separator: "/").compactMap { Double($0) }
             health[ip, default: Health()].smooth(kbps: after("kbps") ?? 0, waits: Int(after("waits") ?? 0), dropped: d.count == 2 && d[1] > 80 ? d[0] / d[1] : 0)
@@ -562,19 +581,36 @@ final class BrowserSession: CastSession {
         } else if note.hasPrefix("problem") { show(a.isEmpty ? "TV connected. Smooth video: trying another way to play it..." : "TV connected. Auto. Quick mode, until smooth video is back.") }
     }
 
-    /// One encoder serves everyone, so the viewer with the most trouble decides.
+    /// The film of a TV; a new one gets its own while there is room.
+    private func film(_ ip: String) -> Film {
+        if let f = filmOf[ip].flatMap({ films[$0] }) { return f }
+        let q = Quality.at(health[ip]?.level ?? 1, still: still)
+        if films.count >= Self.mostFilms, let f = films.values.filter({ !$0.on }).min(by: { $0.lastSegment < $1.lastSegment }) { end(f) }
+        if films.count >= Self.mostFilms, let f = films.values.min(by: { a, b in     // the one nearest in quality
+            func far(_ f: Film) -> Int { abs(f.quality.bitrate - q.bitrate) }; return (far(a), a.id) < (far(b), b.id) }) { filmOf[ip] = f.id; return f }
+        lastFilm += 1
+        let f = Film(lastFilm, q)
+        films[f.id] = f; filmOf[ip] = f.id
+        pipeline.setQuality(f.id, q)
+        logLine("Smooth video: stream \(f.id) is for \(ip), \(q.text)")
+        return f
+    }
+    private func end(_ f: Film) { pipeline.dropVideo(f.id); films[f.id] = nil; filmOf = filmOf.filter { $0.value != f.id } }
+
+    /// Each TV gets the best picture that its own connection and player can take.
     private func adapt() {
-        let now = Date(), active = health.values.filter { now.timeIntervalSince($0.seen) < 25 }
-        // A viewer in auto mode counts also while it shows quick pictures: else the size changes just after each switch, and that restarts the video.
-        let film = health.filter { now.timeIntervalSince($0.value.seen) < 25 && (!$0.value.quick || autoOn.contains($0.key)) }.values
-        if let l = film.map(\.level).max(), Quality.at(l, still: still) != quality {
-            quality = Quality.at(l, still: still)
-            logLine("Quality now \(quality.text)")
-            pipeline.setQuality(quality)
+        let now = Date()
+        for f in films.values {
+            // A viewer in auto mode counts also while it shows quick pictures: else the size changes just after each switch, and that restarts the video.
+            let watching = health.filter { filmOf[$0.key] == f.id && now.timeIntervalSince($0.value.seen) < 25 && (!$0.value.quick || autoOn.contains($0.key)) }
+            guard let l = watching.values.map(\.level).max(), Quality.at(l, still: still) != f.quality else { continue }
+            f.quality = Quality.at(l, still: still)
+            logLine("Quality now \(f.quality.text), for \(watching.keys.sorted().joined(separator: " and "))")
+            pipeline.setQuality(f.id, f.quality)
         }
-        if let l = active.filter(\.quick).map(\.picture).max(), l != pictureLevel {
-            pictureLevel = l
-            logLine("Pictures now \(Quality.pictures[l].width) wide")
+        for (ip, h) in health where h.quick && now.timeIntervalSince(h.seen) < 25 && h.picture != pictureSaid[ip, default: 1] {
+            pictureSaid[ip] = h.picture
+            logLine("Pictures now \(Quality.pictures[h.picture].width) wide, for \(ip)")
         }
     }
 
@@ -595,27 +631,28 @@ final class BrowserSession: CastSession {
             changedAt = now
             if calm == still { otherSince = nil } else if let o = otherSince { if now - o >= 10 { still = calm; otherSince = nil; adapt() } } else { otherSince = now }
         }
-        if videoOn, waitingSegments.isEmpty, -lastSegment.timeIntervalSinceNow > 5 { videoOn = false; pipeline.setVideo(false) }
+        for f in films.values {
+            let idle = -f.lastSegment.timeIntervalSinceNow
+            if f.on, idle > 5, !waitingSegments.contains(where: { filmOf[$0.ip] == f.id }) { f.on = false; pipeline.setVideo(f.id, false) }
+            if !f.on, idle > 60 { end(f) }
+        }
+        stills = stills.filter { now - $0.value.asked < 60 }
         if !status.isEmpty, -lastViewer.timeIntervalSinceNow > 25 { status = ""; onStatus?("") }
     }
 
     // MARK: media
 
-    private func add(key: Bool, video: Bool, _ time: Double, _ d: [UInt8]) {
-        ring.append((nextSeq, key, video, time, d))
-        nextSeq += 1
-        if ring.count > 600 { ring.removeFirst(100) }
-    }
-
-    private func video(_ f: Pipeline.VideoFrame) {
-        if f.sps != sps {
+    private func video(_ id: Int, _ v: Pipeline.VideoFrame) {
+        guard let f = films[id], f.on else { return }
+        if v.sps != f.sps {
             // Viewers that can change size in the middle get the old pieces first, then new headers. Others start afresh.
-            if !sps.isEmpty { sizeSeq = nextSeq; sizeID += 1 }
-            sps = f.sps
+            lastSize += 1; f.sizeBefore = f.size; f.size = lastSize
+            if !f.sps.isEmpty { f.sizeSeq = f.nextSeq }
+            f.sps = v.sps
         }
-        latest = f
-        add(key: f.key, video: true, f.time, f.avcc)
-        serveSegments()
+        f.latest = v
+        f.add(key: v.key, video: true, v.time, v.avcc)
+        serveSegments(f)
     }
 
     private func audio(_ aac: [UInt8], _ time: Double) {
@@ -624,25 +661,28 @@ final class BrowserSession: CastSession {
         self.aac.append((aacNext, aac, time)); aacNext += 1
         if self.aac.count > 200 { self.aac.removeFirst(50) }
         serveAAC()
-        add(key: true, video: false, time, aac)
+        for f in films.values where f.on { f.add(key: true, video: false, time, aac) }
     }
 
-    private func serveSegments() {
-        guard let f = latest, !waitingSegments.isEmpty else { return }
+    private func serveSegments(_ m: Film) {
+        guard let f = m.latest, !waitingSegments.isEmpty else { return }
+        let ring = m.ring, nextSeq = m.nextSeq, sizeSeq = m.sizeSeq, quality = m.quality
         let keys = ring.indices.filter { ring[$0].key && ring[$0].video }
         waitingSegments.removeAll { w in
+            guard filmOf[w.ip] == m.id else { return false }
+            if w.from != 0, !m.started.contains(w.ip) { reply(w.v, "409 Conflict", "text/plain", ""); return true }     // it was watching another film
             let least = max(1, w.frames * quality.fps / 30)
             if w.from != 0, soundIsLate(w.ip, 0.6) { return false }
             let edge = ring.firstIndex { $0.seq >= sizeSeq } ?? ring.count      // the first piece of this size
-            let turn = w.from != 0 && w.size == sizeID - 1 && abs(w.from) >= (ring.first?.seq ?? 0)
-            if w.from != 0, !turn, w.size == nil ? abs(w.from) < sizeSeq : w.size != sizeID { reply(w.v, "409 Conflict", "text/plain", ""); return true }
+            let turn = w.from != 0 && w.size == m.sizeBefore && abs(w.from) >= (ring.first?.seq ?? 0)
+            if w.from != 0, !turn, w.size == nil ? abs(w.from) < sizeSeq : w.size != m.size { reply(w.v, "409 Conflict", "text/plain", ""); return true }
             var start = ring.firstIndex { $0.seq >= abs(w.from) }
             var sound = w.from > 0, base = w.base      // a negative position marks a viewer that joined without sound
             // New, or about 4 s behind: restart from the newest keyframe.
             let fresh = w.from == 0 || w.from > nextSeq || abs(w.from) < (ring.first?.seq ?? 0) || !turn && nextSeq - abs(w.from) > 300
             if fresh {
                 guard let keyAt = w.whole ? keys.last(where: { k in k >= edge && ring[k..<keys.last!].filter { $0.video }.count >= least }) : keys.last(where: { $0 >= edge }) else { return false }
-                if !w.whole, ring.count - keyAt > 40 { pipeline.requestKeyframe(); return false }
+                if !w.whole, ring.count - keyAt > 40 { pipeline.requestKeyframe(m.id); return false }
                 start = keyAt
                 if w.from == 0 {    // tracks and time base cannot change later
                     // Sound that is far behind the picture would never arrive in time: start without it rather than wait forever.
@@ -675,6 +715,7 @@ final class BrowserSession: CastSession {
                 fresh || turn && !old && v ? FMP4.initSegment(sps: f.sps, pps: f.pps, width: quality.width, height: quality.height, video: v, audio: a) : []
             }
             let next = ring[stop - 1].seq + 1
+            m.started.insert(w.ip)
             var body: [UInt8], first: Int
             if w.split {
                 body = header(true, false) + mp4.fragment([vrun])
@@ -686,7 +727,7 @@ final class BrowserSession: CastSession {
             }
             let seconds = Double(pictures.count) / Double(quality.fps), was = pieces[w.ip]
             pieces[w.ip] = (ProcessInfo.processInfo.systemUptime, seconds, body.count, was?.load ?? 0.3, was?.sum ?? (0, 0), was?.count ?? 0)
-            reply(w.v, "200 OK", "video/mp4", Data(body), "X-Angle: \(angleTurn)\r\nX-Size: \(old ? sizeID - 1 : sizeID)\r\nX-Next: \(sound ? next : -next)\r\nX-Base: \(base)\r\nX-Split: \(first)\r\nX-Seconds: \(Double(pictures.count) / Double(quality.fps))\r\nX-Codecs: \(FMP4.codecs(sps: f.sps, audio: sound))\r\n")
+            reply(w.v, "200 OK", "video/mp4", Data(body), "X-Angle: \(angleTurn)\r\nX-Size: \(old ? m.sizeBefore : m.size)\r\nX-Next: \(sound ? next : -next)\r\nX-Base: \(base)\r\nX-Split: \(first)\r\nX-Seconds: \(Double(pictures.count) / Double(quality.fps))\r\nX-Codecs: \(FMP4.codecs(sps: f.sps, audio: sound))\r\n")
             return true
         }
     }
@@ -887,7 +928,7 @@ final class BrowserSession: CastSession {
             l.polishAt = now; marks = calm
         } else if count > 0 {
             if count * 10 > marks.count {       // much is moving: light now, sharp once it stops
-                let p = Quality.pictures[min(pictureLevel + l.drop, Quality.pictures.count - 1)]
+                let p = Quality.pictures[min(pictureLevel(l.ip) + l.drop, Quality.pictures.count - 1)]
                 (sharp, scale, grade, whole) = (false, Double(p.width) / 1920, p.quality, count * 3 > marks.count)
                 // Text that just appeared or is being typed goes out sharp at once, as much as fits; what keeps moving stays light.
                 if textFirst {
@@ -964,28 +1005,29 @@ final class BrowserSession: CastSession {
         lastPicture = now
         housekeeping()
         follow(now)
-        if changed { dirty = true; sharpened = false; changeAt = now }
+        if changed { for m in stills.values { m.dirty = true; m.sharpened = false }; changeAt = now }
         pump()
         servePictures()
-        guard now - askedPicture < 6, !jpegBusy else { return }
-        let sharp = !dirty && !sharpened && now - changeAt > 0.25
-        guard dirty || sharp else { return }
-        dirty = false
-        if sharp { sharpened = true }
-        jpegBusy = true
-        let p = sharp ? Quality.sharp(pictureLevel) : Quality.pictures[pictureLevel]
-        jpegQ.async {
-            let scale = CGFloat(p.width) / CGFloat(CVPixelBufferGetWidth(pb))
-            let img = CIImage(cvPixelBuffer: pb).transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            let key = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
-            let jpg = self.ci.jpegRepresentation(of: img, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [key: p.quality])
-            self.q.async {
-                self.jpegBusy = false
-                guard let jpg else { return }
-                self.jpegCount += 1
-                self.jpegs.append((self.jpegCount, now, sharp, jpg))
-                while self.jpegs.count > 1, now - self.jpegs[0].time > 1.5 { self.jpegs.removeFirst() }
-                self.servePictures()
+        for (ip, m) in stills where now - m.asked < 6 && !m.busy {
+            let sharp = !m.dirty && !m.sharpened && now - changeAt > 0.25
+            guard m.dirty || sharp else { continue }
+            m.dirty = false
+            if sharp { m.sharpened = true }
+            m.busy = true
+            let level = pictureLevel(ip), p = sharp ? Quality.sharp(level) : Quality.pictures[level]
+            jpegQ.async {
+                let scale = CGFloat(p.width) / CGFloat(CVPixelBufferGetWidth(pb))
+                let img = CIImage(cvPixelBuffer: pb).transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                let key = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+                let jpg = self.ci.jpegRepresentation(of: img, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [key: p.quality])
+                self.q.async {
+                    m.busy = false
+                    guard let jpg else { return }
+                    self.jpegCount += 1
+                    m.jpegs.append((self.jpegCount, now, sharp, jpg))
+                    while m.jpegs.count > 1, now - m.jpegs[0].time > 1.5 { m.jpegs.removeFirst() }
+                    self.servePictures()
+                }
             }
         }
     }
@@ -994,7 +1036,7 @@ final class BrowserSession: CastSession {
         let now = ProcessInfo.processInfo.systemUptime
         waitingPictures.removeAll { w in
             let delay = now - loudAt < 3 ? w.delay : 0      // nothing to match while the Mac is silent
-            guard let p = jpegs.last(where: { now - $0.time >= delay }) else { return false }
+            guard let p = stills[w.v.ip]?.jpegs.last(where: { now - $0.time >= delay }) else { return false }
             guard p.n != served[w.id] , p.n > served[w.id, default: 0] || now - w.since > 2.5 else {
                 // Nothing new: answer now and then anyway, so the viewer knows the Mac is there.
                 guard now - w.since > 2.5 else { return false }

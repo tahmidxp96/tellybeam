@@ -293,11 +293,11 @@ struct ContentView: View {
                     switch up.step {
                     case .none: Button("Update") { up.update() }.help("Downloads it from GitHub, then closes and opens TellyBeam")
                     case .loading: ProgressView().controlSize(.small); Text("Downloading…").foregroundStyle(.secondary)
-                    case .waiting: Text("Ready").foregroundStyle(.secondary)
+                    case .waiting: Button("Quit and Update") { up.update() }.help("Quits TellyBeam, installs the update and opens it again")
                     case .installing: ProgressView().controlSize(.small); Text("Installing…").foregroundStyle(.secondary)
                     }
                 }
-                if up.step == .waiting { Text("It installs when you stop casting.").font(.callout).foregroundStyle(.secondary) }
+                if up.step == .waiting { Text("Downloaded. It also installs when you quit TellyBeam.").font(.callout).foregroundStyle(.secondary) }
             }
         }
         switch m.state {
@@ -864,7 +864,7 @@ private struct ModeCard: View {
         if i.action == #selector(startSecond(_:)) { i.state = model.state != .idle && model.extend ? .on : .off }
         let tag = i.representedObject as? String
         switch i.action {
-        case #selector(checkUpdates(_:)): i.title = updater.found.map { updater.step == .waiting ? "TellyBeam \($0.version) Installs When You Stop Casting" : "Update to TellyBeam \($0.version)…" } ?? "Check for Updates…"
+        case #selector(checkUpdates(_:)): i.title = updater.found.map { updater.step == .waiting ? "Quit and Update to TellyBeam \($0.version)…" : "Update to TellyBeam \($0.version)…" } ?? "Check for Updates…"
         case #selector(toggleUpdates(_:)): i.state = updater.automatic ? .on : .off
         case #selector(toggleSound(_:)): i.state = model.sound ? .on : .off
         case #selector(toggleQuiet(_:)): i.state = model.quietMac ? .on : .off
@@ -877,7 +877,7 @@ private struct ModeCard: View {
         return switch i.action {
         case #selector(toggleSound(_:)), #selector(toggleCode(_:)), #selector(pickScreen(_:)): model.state == .idle
         case #selector(toggleQuiet(_:)): model.sound
-        case #selector(checkUpdates(_:)): !updater.busy && updater.step == .none
+        case #selector(checkUpdates(_:)): !updater.busy && (updater.step == .none || updater.step == .waiting)
         case #selector(pickMode(_:)), #selector(matchSeat(_:)): model.onTV
         case #selector(toggleAngle(_:)): model.angle.tuned
         case #selector(startCopy(_:)), #selector(startSecond(_:)): model.state == .idle
@@ -1050,8 +1050,8 @@ func commandLine(_ args: [String]) async -> Int32 {
 
 /// Two copies at once take two ports, and a TV stays with the first. So offer to close the one that is open already.
 @MainActor func onlyCopy() {
-    let me = NSRunningApplication.current
-    let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "").filter { $0 != me && $0.activationPolicy == .regular && !$0.isTerminated }
+    OldSelf.close(args)
+    let others = OldSelf.others().filter { $0.activationPolicy == .regular }
     guard let other = others.first else { return }
     let theirs = other.bundleURL.flatMap { NSDictionary(contentsOf: $0.appendingPathComponent("Contents/Info.plist"))?["CFBundleShortVersionString"] as? String }
     let a = NSAlert()
@@ -1063,7 +1063,7 @@ func commandLine(_ args: [String]) async -> Int32 {
     guard a.runModal() == .alertFirstButtonReturn else { other.activate(); exit(0) }
     others.forEach { $0.terminate() }
     let end = Date(timeIntervalSinceNow: 8)
-    while others.contains(where: { !$0.isTerminated }), Date() < end { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1)) }
+    while others.contains(where: OldSelf.alive), Date() < end { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1)) }
 }
 
 signal(SIGPIPE, SIG_IGN)

@@ -201,7 +201,7 @@ final class MiracastSession: CastSession {
             play()
         case "SET_PARAMETER":
             reply(h)
-            if body.contains("wfd_idr_request") { pipeline?.requestKeyframe() }
+            if body.contains("wfd_idr_request") { pipeline?.requestKeyframe(0) }
         case "TEARDOWN":
             reply(h, ["Session: \(session)"])
             end("The receiver ended the session.")
@@ -250,7 +250,7 @@ final class MiracastSession: CastSession {
     }
 
     private func play() {
-        guard pipeline == nil, !finished else { pipeline?.requestKeyframe(); return }
+        guard pipeline == nil, !finished else { pipeline?.requestKeyframe(0); return }
         let p = Pipeline(settings)
         pipeline = p
         p.onChunk = { [weak self] c in self?.sendRTP(c) }
