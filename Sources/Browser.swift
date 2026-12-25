@@ -12,6 +12,8 @@ final class BrowserSession: CastSession {
     private let q = DispatchQueue(label: "cast.web", qos: .userInteractive)
     private let jpegQ = DispatchQueue(label: "cast.jpeg", qos: .userInitiated)
     private let ci = CIContext()
+    /// Typed on the page of a new TV, it does the same as Allow on the Mac.
+    var shownCode: String { settings.pageCode ? code : "" }
     private let code = String(format: "%04d", Int.random(in: 0...9999))
     private var listener: NWListener?
     private var viewers: [ObjectIdentifier: Viewer] = [:]
@@ -235,7 +237,7 @@ final class BrowserSession: CastSession {
         }
         guard port != 0 else { throw CastError("Could not open a port for the web page.") }
         guard let ip = Net.localIP(toward: "192.0.2.1") ?? Net.interfaceIPs().first else { throw CastError("Not connected to a network.") }
-        url = "http://\(ip):\(port)" + (settings.pageCode ? "/\(code)" : "")
+        url = "http://\(ip):\(port)"
         try await pipeline.start()
     }
 
@@ -349,11 +351,12 @@ final class BrowserSession: CastSession {
         if let p = parts.first, p.count == 4, p.allSatisfy(\.isASCII), Int(p) != nil { typed = p; parts.removeFirst() }
         let key = header("cookie").components(separatedBy: ";").map { $0.trimmingCharacters(in: .whitespaces) }.first { $0.hasPrefix("tb=") }.map { String($0.dropFirst(3).prefix(80)) }
         let print = key.map(Trust.fingerprint), now = ProcessInfo.processInfo.systemUptime
-        if parts.first == "pair" || typed != nil && parts.isEmpty { return pair(v, typed, parts.dropFirst().first, print, header("user-agent")) }
+        if parts.first == "pair" || typed != nil && parts.isEmpty { return pair(v, typed, Array(parts.dropFirst()), print, header("user-agent")) }
         // The page itself, its icon and its version are the same for everybody and hold nothing of this Mac. All the rest needs the key of an allowed device.
         if let what = parts.first, !["app.appcache", "app.webmanifest", "icon.png"].contains(what) {
             if what == "favicon.ico" { return reply(v, "404 Not Found", "text/plain", "") }
-            guard let print, let d = known(print), !cutOff.contains(d.id) else { return reply(v, "403 Forbidden", "text/plain", "") }
+            // "Not found" makes pages of 2.11 and older load again, and so they get here. They would do nothing with "forbidden".
+            guard let print, let d = known(print), !cutOff.contains(d.id) else { return reply(v, what == "hi" ? "404 Not Found" : "403 Forbidden", "text/plain", "") }
             // One key belongs to one device. A copy that shows up elsewhere while the real one is watching gets nothing.
             if let u = inUse[d.id], u.ip != ip, now - u.at < 13 { logLine("The key of \(d.name) was also used from \(ip): refused"); return reply(v, "403 Forbidden", "text/plain", "") }
             if inUse[d.id]?.ip != ip { trust.saw(d.id, ip); logLine("Device \(d.name) connected from \(ip)") }
@@ -464,46 +467,69 @@ final class BrowserSession: CastSession {
         }
     }
 
-    /// A new device: the code first when that is on, and then a person at the Mac has to allow it.
-    private func pair(_ v: Viewer, _ typed: String?, _ what: String?, _ print: String?, _ agent: String) {
-        let now = ProcessInfo.processInfo.systemUptime, html = "text/html; charset=utf-8"
+    /// A new device gets in one of two ways: a person at the Mac clicks Allow, or somebody types the code that only the Mac shows.
+    private func pair(_ v: Viewer, _ typed: String?, _ parts: [String], _ print: String?, _ agent: String) {
+        let now = ProcessInfo.processInfo.systemUptime, html = "text/html; charset=utf-8", what = parts.first
         func say(_ title: String, _ text: String, _ more: String = "") { reply(v, "200 OK", html, pairPage(title, text, more)) }
+        func state(_ s: String) { reply(v, "200 OK", "application/json", "{\"s\":\"\(s)\"}") }
+        func cookie(_ key: String) -> String { "Set-Cookie: tb=\(key); Path=/; Max-Age=34560000; HttpOnly; SameSite=Lax\r\n" }
         asks = asks.filter { now - $0.value.at < 120 }
-        let d = print.flatMap(known), cut = d.map { cutOff.contains($0.id) } ?? false
-        if what == "state" {
-            let a = print.flatMap { asks[$0] }
-            return reply(v, "200 OK", "application/json", "{\"s\":\"\(d != nil && !cut ? "yes" : a == nil ? "gone" : a!.answer == .no ? "no" : "wait")\"}")
+        let d = print.flatMap(known), cut = d.map { cutOff.contains($0.id) } ?? false, no = refused[v.ip].map { now - $0 < 300 } ?? false
+        // Four digits are easy on a TV remote, so limit guessing instead of lengthening the code. When it is used up, Allow on the Mac still works.
+        let open = settings.pageCode && !cut && !no && badTries[v.ip, default: []].count < 5 && wrongCodes < 20
+        func right(_ c: String) -> Bool {
+            if c == code { return true }
+            if badTries[v.ip, default: []].insert(c).inserted { wrongCodes += 1 }
+            return false
         }
-        let again = "<button autofocus onclick=\"location.href='/pair/ask'\">Ask the Mac</button>"
+        func trustNow(_ mark: String) {
+            trust.add(Device(id: UUID().uuidString, name: Trust.name(agent), print: mark, added: Date(), seen: Date(), ip: v.ip))
+            asks = asks.filter { $0.key != mark && $0.value.ip != v.ip }
+            logLine("Device \(Trust.name(agent)) at \(v.ip): allowed with the code"); tellAsks(); tellGuests()
+        }
+        if what == "state" {
+            if print == nil { return state("cookie") }
+            let a = print.flatMap { asks[$0] }
+            return state(d != nil && !cut ? "yes" : a == nil ? "gone" : a!.answer == .no ? "no" : "wait")
+        }
+        if what == "code" {
+            guard let print else { return state("cookie") }
+            if d != nil && !cut { return state("yes") }
+            guard open, parts.count == 2, parts[1].count == 4 else { return state("closed") }
+            guard right(parts[1]) else { return state("wrong") }
+            trustNow(print)
+            return state("yes")
+        }
+        let again = "<button autofocus onclick=\"location.replace('/pair/ask')\">Ask the Mac</button>"
         if let d, !cut {
             if let u = inUse[d.id], u.ip != v.ip, now - u.at < 13 { return say("Already in use", "This device's key is being used somewhere else. Remove the device on the Mac, then connect again.") }
             return reply(v, "302 Found", "text/plain", Data(), "Location: /\r\n")
         }
-        if let t = refused[v.ip], now - t < 300 { return say("Not allowed", "The Mac declined this device. You can ask again in a few minutes, or stop and start casting.") }
-        if let print, let a = asks[print], a.answer == .wait { return say(a.number, waiting, pairWait) }
-        if settings.pageCode, !cut {
-            // Four digits are easy on a TV remote, so limit guessing instead of lengthening the code. The person at the Mac still has the last word.
-            guard badTries[v.ip, default: []].count < 10, wrongCodes < 40 else { return reply(v, "403 Forbidden", "text/plain", "Too many wrong codes. Restart casting on the Mac.") }
-            guard let typed else { return reply(v, "200 OK", html, codePage) }
-            guard typed == code else {
-                if badTries[v.ip, default: []].insert(typed).inserted { wrongCodes += 1 }
-                return reply(v, "404 Not Found", html, codePage)
-            }
-        } else if typed == nil, what != "ask" {
-            return say(cut ? "Disconnected" : "New device", cut ? "This device was disconnected on the Mac." : "The Mac has to allow this device before it can show anything.", again)
+        if no { return say("Not allowed", "The Mac declined this device. You can ask again in a few minutes, or stop and start casting.") }
+        // An address with the code behind it works too.
+        if let typed, open, right(typed) {
+            let key = Trust.newKey()
+            trustNow(Trust.fingerprint(key))
+            return reply(v, "302 Found", "text/plain", Data(), "Location: /\r\n" + cookie(key))
         }
+        func page(_ extra: String = "") {
+            let text = open ? "Type the code shown on the Mac, or click Allow there." : "Click Allow in TellyBeam on the Mac."
+            reply(v, "200 OK", html, pairPage("Connect this TV", text, (open ? pairCode : "") + pairWait), extra)
+        }
+        if let print, let a = asks[print], a.answer == .wait { return page() }
+        if what == "late" { return say("Still there?", "Nobody answered on the Mac.", again) }
+        if cut, what != "ask" { return say("Disconnected", "This device was disconnected on the Mac.", again) }
         asks = asks.filter { $0.value.ip != v.ip || $0.value.answer != .wait }
         guard asks.values.filter({ $0.answer == .wait }).count < 3 else { return say("One moment", "Other devices are asking too. Try again in a minute.", again) }
         let key = Trust.newKey(), mark = cut ? print! : Trust.fingerprint(key)
-        let a = Ask(id: UUID().uuidString, name: d?.name ?? Trust.name(agent), ip: v.ip, number: String(format: "%02d", Int.random(in: 10...99)), at: now)
+        let a = Ask(id: UUID().uuidString, name: d?.name ?? Trust.name(agent), ip: v.ip, at: now)
         asks[mark] = a
         logLine("Device \(a.name) at \(a.ip) asks to watch")
         tellAsks()
         q.asyncAfter(deadline: .now() + 121) { self.asks = self.asks.filter { ProcessInfo.processInfo.systemUptime - $0.value.at < 120 }; self.tellAsks() }
-        // The key works only after the answer. Scripts cannot read it, and other sites cannot use it.
-        reply(v, "200 OK", html, pairPage(a.number, waiting, pairWait), cut ? "" : "Set-Cookie: tb=\(key); Path=/; Max-Age=34560000; HttpOnly; SameSite=Lax\r\n")
+        // The key works only once the device is allowed. Scripts cannot read it, and other sites cannot use it.
+        page(cut ? "" : cookie(key))
     }
-    private var waiting: String { "Click Allow in TellyBeam on the Mac, if it shows this number." }
 
     /// Turns the viewer's own reports into one line for the app window.
     private func watch(_ note: String, _ ip: String) {
@@ -974,23 +1000,23 @@ final class BrowserSession: CastSession {
 private func pairPage(_ title: String, _ text: String, _ more: String) -> Data {
     Data("""
     <!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TellyBeam</title>
-    <style>html{font-size:5.2083vw;-webkit-text-size-adjust:100%}@media(min-aspect-ratio:16/9){html{font-size:9.259vh}}@media(max-aspect-ratio:1/1){html{font-size:12.5vw}}body{margin:0;background:#0b0d14;color:#d5d7de;font:.36rem/1.45 sans-serif;text-align:center;padding:22vh 8% 0}h1{font-size:1.1rem;line-height:1.2;color:#fff;margin:0 0 .2rem}p{margin:0 0 .4rem}button{font:inherit;color:#111;background:#fff;border:0;border-radius:.16rem;padding:.16rem .5rem;outline:none;box-shadow:0 0 0 .05rem #0a84ff}</style></head>
+    <style>html{font-size:5.2083vw;-webkit-text-size-adjust:100%}@media(min-aspect-ratio:16/9){html{font-size:9.259vh}}@media(max-aspect-ratio:1/1){html{font-size:12.5vw}}body{margin:0;background:#0b0d14;color:#d5d7de;font:.36rem/1.45 sans-serif;text-align:center;padding:22vh 8% 0}h1{font-size:.8rem;line-height:1.2;color:#fff;margin:0 0 .2rem}p{margin:0 0 .4rem}button,input{font:inherit;color:#111;background:#fff;border:0;border-radius:.16rem;padding:.16rem .5rem;outline:none}input{width:3rem;box-sizing:border-box;padding:.16rem;text-align:center;letter-spacing:.2em}button:focus,input:focus{box-shadow:0 0 0 .07rem #0a84ff}</style></head>
     <body><h1>\(title)</h1><p id="p">\(text)</p>\(more)</body></html>
     """.utf8)
 }
 private let pairWait = """
 <script>
-var n=0;function ask(){var x=new XMLHttpRequest();x.open('GET','/pair/state?'+Date.now());x.timeout=5000;x.onerror=x.ontimeout=function(){setTimeout(ask,2000)};
-x.onload=function(){var s='';try{s=JSON.parse(x.responseText).s}catch(e){}if(s==='yes')return location.replace('/');if(s==='no'||s==='gone')return location.replace('/pair');setTimeout(ask,1200)};x.send()}
+var P=document.getElementById('p');
+function get(u,cb){var x=new XMLHttpRequest();x.open('GET',u);x.timeout=5000;x.onerror=x.ontimeout=function(){cb('')};x.onload=function(){var s='';try{s=JSON.parse(x.responseText).s}catch(e){}cb(s)};x.send()}
+function got(s){if(s==='yes')location.replace('/');else if(s==='no')location.replace('/pair');else if(s==='gone')location.replace('/pair/late');else if(s==='cookie')P.innerHTML='This browser blocks cookies. Allow them in its settings, then open this page again.';else return false;return true}
+function ask(){get('/pair/state?'+Date.now(),function(s){if(!got(s))setTimeout(ask,1200)})}
+function send(){var c=document.getElementById('c'),t=c.value.replace(/[^0-9]/g,'');if(t.length!==4)return false;
+ get('/pair/code/'+t+'?'+Date.now(),function(s){if(got(s))return;c.value='';if(s==='closed'){document.getElementById('f').style.display='none';P.innerHTML='Too many wrong codes. Click Allow in TellyBeam on the Mac.'}else P.innerHTML=s==='wrong'?'That is not the code. Look at TellyBeam on the Mac and try again.':'The Mac did not answer. Try again.'});return false}
 setTimeout(ask,1200);
 </script>
 """
-
-private let codePage = """
-<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TellyBeam</title>
-<style>html{font-size:5.2083vw;-webkit-text-size-adjust:100%}@media(min-aspect-ratio:16/9){html{font-size:9.259vh}}@media(max-aspect-ratio:1/1){html{font-size:12.5vw}}body{margin:0;background:#111;color:#eee;font:.38rem sans-serif;text-align:center;padding-top:18vh}input,button{font-size:.52rem;padding:.14rem;margin:.06rem;width:2.6rem;box-sizing:border-box;text-align:center;border-radius:.14rem;border:.04rem solid #888}:focus{outline:.06rem solid #3b9cff}</style></head>
-<body><p>Enter the 4-digit code shown on the Mac</p><form onsubmit="location.href='/'+document.getElementById('c').value;return false">
-<input id="c" type="tel" maxlength="4" autofocus> <button>OK</button></form></body></html>
+private let pairCode = """
+<form id="f" onsubmit="return send()"><input id="c" type="tel" maxlength="4" autocomplete="off" aria-label="Code" autofocus oninput="if(this.value.length===4)send()"> <button>OK</button></form>
 """
 
 // Written in old-style JavaScript on purpose: TV browsers lag years behind.
@@ -1047,7 +1073,7 @@ html,body{margin:0;height:100%;background:#000;overflow:hidden}video,img,canvas{
 </style></head>
 <body><div id="l"><svg width="150" height="150" viewBox="0 0 100 100"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#296bdb"/><stop offset="1" stop-color="#1a295c"/></linearGradient></defs><rect width="100" height="100" rx="23" fill="url(#g)"/><rect x="14" y="23" width="72" height="45" rx="6" fill="#fff"/><rect x="18" y="27" width="64" height="37" rx="3" fill="#121a38"/><rect x="36" y="73" width="29" height="5" rx="2.5" fill="#fff"/><path d="M41.500 32V57L47.500 52L51 60.500L56 58L52 50H60Z" fill="#fff"/></svg><p>TellyBeam</p></div><video id="v" muted playsinline></video><canvas id="c" width="1920" height="1080" style="visibility:hidden"></canvas><img id="i" alt="" style="visibility:hidden"><img id="j" alt="" style="visibility:hidden"><canvas id="vg" width="16" height="9" style="visibility:hidden"></canvas><img id="ptr" alt="" style="visibility:hidden"><div id="t" class="g in" role="status" aria-live="polite"><div id="ti"></div><div><b id="s">Connecting to your Mac</b><p id="sp"></p></div></div>
 <div id="o" style="display:none"><svg width="150" height="150" viewBox="0 0 100 100"><defs><linearGradient id="g2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#296bdb"/><stop offset="1" stop-color="#1a295c"/></linearGradient></defs><rect width="100" height="100" rx="23" fill="url(#g2)"/><rect x="14" y="23" width="72" height="45" rx="6" fill="#fff"/><rect x="18" y="27" width="64" height="37" rx="3" fill="#121a38"/><rect x="36" y="73" width="29" height="5" rx="2.5" fill="#fff"/><path d="M41.500 32V57L47.500 52L51 60.500L56 58L52 50H60Z" fill="#fff"/></svg><h1 id="oh"></h1><p id="o1"></p><p id="o2"></p><p id="o3"></p><div id="ol"></div></div>
-<pre id="d" class="g" style="display:none"></pre><div id="m" style="display:none"><div id="mp" class="g"><div id="mh0"><span id="mt"></span><span id="mc"></span></div><div id="r0"><button id="b0"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg><span></span><b></b></button><button id="b1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.500v5h3.500L12 18.500v-13L7.500 9.500z"/><path class="w" d="M15.500 9a4 4 0 0 1 0 6M18 6.500a8 8 0 0 1 0 11"/><path class="x" d="M16 9.500l5 5M21 9.500l-5 5"/></svg><span></span><b></b></button><button id="b2"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3L5 14h6l-1 7 8-11h-6z"/></svg><span></span><b></b></button><button id="b3"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg><span></span><b></b></button><button id="b4"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.500-5.800M20 3.500V8h-4.500"/></svg><span></span><b></b></button><button id="b5"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18"/></svg><span></span><b></b></button></div><div id="r1" style="display:none"></div><div id="mh"></div><div id="mw"></div></div></div>
+<pre id="d" class="g" style="display:none"></pre><div id="m" style="display:none"><div id="mp" class="g"><div id="mh0"><span id="mt"></span><span id="mc"></span></div><div id="r0"><button id="b0"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg><span></span><b></b></button><button id="b1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.500v5h3.500L12 18.500v-13L7.500 9.500z"/><path class="w" d="M15.500 9a4 4 0 0 1 0 6M18 6.500a8 8 0 0 1 0 11"/><path class="x" d="M16 9.500l5 5M21 9.500l-5 5"/></svg><span></span><b></b></button><button id="b2"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3L5 14h6l-1 7 8-11h-6z"/></svg><span></span><b></b></button><button id="b3"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg><span></span><b></b></button><button id="b4"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.500-5.800M20 3.500V8h-4.500"/></svg><span></span><b></b></button><button id="b5"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18"/></svg><span></span><b></b></button><button id="b6"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4H5v16h5M10 12h10M16.500 8.500L20 12l-3.500 3.500"/></svg><span></span><b></b></button></div><div id="r1" style="display:none"></div><div id="mh"></div><div id="mw"></div></div></div>
 <div id="k" style="display:none"><canvas id="kc"></canvas><div id="kp"><h2 id="kh"></h2><p id="kt"></p><button id="k0"></button><button id="k1"></button><button id="k2"></button><button id="k3"></button></div></div>
 <script>
 var base=location.pathname.replace(/\\/+$/,''),v=document.getElementById('v'),im=document.getElementById('i'),t=document.getElementById('t'),s=document.getElementById('s');
@@ -1094,11 +1120,11 @@ var ac=window.applicationCache;
 if(ac)ac.addEventListener('updateready',function(){try{ac.swapCache()}catch(e){}reload()});
 function fresh(o){if(o.v===VER)return;if(ac&&ac.status!==0)try{ac.update();return}catch(e){}reload()}
 // The Mac does not know this device, or has disconnected it: go and ask.
-function lost(o,code){if(code===403){picRun++;gen++;quiet();if(stop)stop();location.href='/pair';return}if(code===404)reload();
+function lost(o,code){if(bye)return;if(code===403||code===404){picRun++;gen++;quiet();if(stop)stop();location.replace('/pair');return}
  if(!off){seatClose();choosing=false;found=[];msel=0;off=true;gen++;picRun++;quiet();if(stop)stop();hush(true);if(state0!=='new')state0='lost'}
  var a=['Not connected to the Mac','On the Mac, open TellyBeam and click Start Casting.','Check that the Mac is awake and on the same network as this TV.','If TellyBeam shows a different address, open that one here.'];
  if(o)a=['Waiting for the Mac\\'s picture','The Mac is connected but is not sending a picture yet.','Wake the Mac\\'s screen, or stop and start casting again.',''];
- else if(code===404)a=['Casting was restarted','TellyBeam now uses another address or code.','Open the address it shows on the Mac.',''];
+ else if(code===404)a=['Casting was restarted','TellyBeam now uses another address.','Open the address it shows on the Mac.',''];
  if(choosing)return;
  el('oh').textContent=a[0];el('o1').textContent=a[1];el('o2').textContent=a[2];el('o3').textContent=a[3];el('o').style.display='block';if(!o){seek();seekKnown()}macList();fitOff()}
 function back(){off=false;clearTimeout(goTimer);seeking=0;if(choosing)macList();else{el('ol').innerHTML='';el('o').style.display='none'}begin(last)}
@@ -1368,14 +1394,20 @@ function macFound(at,o){for(var i=0;i<found.length;i++)if(found[i].id===o.id)ret
  // The Mac used before has only moved to another address: go there without asking, unless the person is choosing.
  if(off&&!choosing&&myMac&&myMac.id===o.id&&at!==location.host){clearTimeout(goTimer);goTimer=setTimeout(function(){if(off&&!choosing)macOpen(at)},4000)}
  macList()}
-function macOpen(at){if(at===location.host){if(choosing)macClose();return}clearTimeout(goTimer);location.href='http://'+at+'/'}
-function macRows(){var r=found.map(function(m){return {name:m.name,sub:m.at===location.host&&!off?'connected now':m.at,at:m.at}});if(choosing)r.push({name:'Close',sub:'',at:null});return r}
+function macOpen(at){if(bye)return;if(at===location.host&&!off){if(choosing)macClose();return}clearTimeout(goTimer);location.replace('http://'+at+'/')}
+// Leaving: everything stops, and what is left is a plain page with a pointer that catches no buttons, so the TV's own Back and address bar work again.
+var bye=false;
+function leave(){if(bye)return;note('left the page');var live=!off;setFull(false);off=true;gen++;picRun++;quiet();if(stop)stop();hush(true);try{if(tele)tele.pause()}catch(e){}try{if(ctx)ctx.close()}catch(e){}bye=true;
+ for(var i=setTimeout(function(){},0);i>0;i--){clearTimeout(i);clearInterval(i)}
+ var d=document;d.open();d.write("<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>TellyBeam</title></head><body style='margin:0;background:#0b0d14;color:#d5d7de;font:"+Math.round(unit*.34)+"px/1.5 sans-serif;text-align:center;padding:22vh 8% 0'><h1 style='color:#fff;margin:0 0 .3em'>You have left TellyBeam</h1><p>Press Back or Home on the remote, or go to another page.</p>"+(live?'<p>The Mac is still casting.</p>':'')+"<button style='font:inherit;padding:.4em 1.2em;margin-top:.8em' onclick='location.reload()'>Watch again</button></body></html>");d.close();
+ if(alone)try{window.close()}catch(e){}}
+function macRows(){var r=found.map(function(m){return {name:m.name,sub:m.at===location.host&&!off?'connected now':m.at,at:m.at}});if(choosing)r.push({name:'Close',sub:'',at:null});if(off)r.push({name:'Exit',sub:'leave this page',at:null,bye:true});return r}
 function macList(){var box=el('ol'),r=macRows(),i,b,sm;box.innerHTML='';if(!off&&!choosing)return;
  var p=document.createElement('p');p.textContent=found.length?(off&&!choosing&&myMac&&found.some(function(m){return m.id===myMac.id&&m.at!==location.host})?'Your Mac has a new address. Opening it now.':'Choose a Mac with up and down, then press OK.'):seeking?'Looking for Macs on this network...':'No other Mac is casting on this network. Looking again soon.';box.appendChild(p);
- if(found.length||choosing)for(i=0;i<r.length;i++){b=document.createElement('div');b.className='mac';b.textContent=r[i].name;if(r[i].sub){sm=document.createElement('small');sm.textContent=r[i].sub;b.appendChild(sm)}b.onmouseover=(function(k){return function(){if(ctl==='free')macPick(k)}})(i);box.appendChild(b)}
+ for(i=0;i<r.length;i++){b=document.createElement('div');b.className='mac';b.textContent=r[i].name;if(r[i].sub){sm=document.createElement('small');sm.textContent=r[i].sub;b.appendChild(sm)}b.onmouseover=(function(k){return function(){if(ctl==='free')macPick(k)}})(i);box.appendChild(b)}
  macPick(Math.min(msel,Math.max(0,r.length-1)));fitOff()}
 function macPick(i){var b=el('ol').querySelectorAll('.mac'),n=b.length;if(!n)return;msel=(i+n)%n;for(var k=0;k<n;k++)b[k].className='mac'+(k===msel?' on':'')}
-function macGo(){var r=macRows()[msel];if(!r)return;clearTimeout(goTimer);if(!r.at)return macClose();macOpen(r.at)}
+function macGo(){var r=macRows()[msel];if(!r)return;clearTimeout(goTimer);if(r.bye)return leave();if(!r.at)return macClose();macOpen(r.at)}
 function macChoose(){if(custom)customize(false);if(shown())hide();choosing=true;found=[];msel=0;seeking=0;el('oh').textContent='Macs on this network';el('o1').textContent='Every Mac that is casting with TellyBeam shows up here.';el('o2').textContent=el('o3').textContent='';el('o').style.display='block';cursor();seek();macList()}
 function macClose(){choosing=false;seeking=0;el('ol').innerHTML='';if(!off)el('o').style.display='none';else macList();cursor()}
 function macClick(e){var b=el('ol').querySelectorAll('.mac'),i;if(ctl!=='free')return macGo();for(i=0;i<b.length;i++)if(b[i].contains(e.target)){msel=i;return macGo()}}
@@ -1600,7 +1632,7 @@ window.addEventListener('resize',fit);window.addEventListener('orientationchange
 dress();
 var bt=[],rw=[];
 function hover(i,row){return function(){if(ctl==='free'&&custom===row&&shown())pick(i)}}
-for(var bi=0;bi<6;bi++){bt.push(el('b'+bi));bt[bi].onmouseover=hover(bi,false)}
+for(var bi=0;bi<7;bi++){bt.push(el('b'+bi));bt[bi].onmouseover=hover(bi,false)}
 for(var ri=0;ri<opts.length;ri++){var rd=document.createElement('div');rd.className='row';rd.innerHTML='<span></span><b></b>';rd.firstChild.textContent=opts[ri].t;rd.onmouseover=hover(ri,true);el('r1').appendChild(rd);rw.push(rd)}
 function shown(){return menu.style.display!=='none'}
 function values(){for(var i=0;i<opts.length;i++){var o=opts[i],b=rw[i].lastChild,x='';
@@ -1616,11 +1648,11 @@ function customize(on){custom=on;dress();el('r0').style.display=on?'none':'';el(
  if(on){sync0=sync;values()}
  else if(sync!==sync0){try{localStorage.setItem('sync',sync)}catch(e){}note('sound timing '+sync);sync0=sync;if(simple)sound();else video()}
  label();fitMenu()}
-function hide(){if(custom)customize(false);menu.style.display='none';next();devLen=0;fitDev();document.body.style.cursor='none';clearTimeout(menuTimer);if(document.activeElement&&document.activeElement.blur)document.activeElement.blur()}
+function hide(){if(custom)customize(false);menu.style.display='none';next();devLen=0;fitDev();cursor();clearTimeout(menuTimer);if(document.activeElement&&document.activeElement.blur)document.activeElement.blur()}
 function hint(){var x=[isFull()?'Press OK to leave full screen.':'Press OK to fill the whole screen.',
   soundOn?'The Mac\\'s sound plays here. Press OK to turn it off.':'Sound is off. Press OK to play the Mac\\'s sound on this TV.',
   mode==='auto'?'Auto: quick while you use the mouse, smooth when you stop. OK: Quick only.':mode==='quick'?'Quick: always fast, best for working. Press OK for Smooth only.':'Smooth: always best for films, slower mouse. Press OK for '+(canAuto?'Auto.':'Quick.'),
-  'Color, text size, position, sound timing and more.','Press OK if the picture is stuck.','Closes this menu. Casting goes on.'];
+  'Color, text size, position, sound timing and more.','Press OK if the picture is stuck.','Closes this menu. Casting goes on.','Leaves this page and brings the pointer back.'];
  var oo=opts[sel<0?0:sel];el('mh').textContent=custom?(oo&&oo.k==='app'?appHow():oo&&oo.k==='ctl'?'In use now: '+CTL[ctl]+'.':oo?oo.h:''):sel<0?'':!armed&&sel===0?'Press OK for sound and full screen.':x[sel]}
 function pick(i){var tall=el('mp').offsetHeight;var set=custom?rw:bt,n=set.length;sel=(i+n)%n;for(var k=0;k<n;k++){set[k].className=(custom?'row ':'')+(k===sel?'on':'')}hint();if(el('mp').offsetHeight>tall)fitMenu();stay()}
 function stay(){clearTimeout(menuTimer);menuTimer=setTimeout(hide,custom?30000:ctl==='free'?5000:10000)}
@@ -1630,7 +1662,7 @@ function label(){var d=new Date(),h=d.getHours(),m=d.getMinutes();
  mt.textContent=custom?'Customize':(mode==='auto'?'Auto is on: '+(simple?'quick now':'smooth now'):simple?'Quick mode is on':'Smooth video is on')+(last&&last.late&&simple?' · about '+last.late.toFixed(2)+' s behind the Mac':'');
  el('mc').textContent=LOOK.clock?h+':'+(m<10?'0':'')+m:'';
  var w=!custom&&last&&last.tip||'';el('mw').textContent=w;el('mw').style.display=w?'':'none';
- var f=isFull();text(0,'Full screen',f?'On':'Off',f);text(1,'Sound',soundOn?'On':'Off',soundOn);text(2,'Picture mode',mode==='auto'?'Auto':mode==='quick'?'Quick':'Smooth');text(3,'Customize');text(4,'Reconnect');text(5,'Close menu')}
+ var f=isFull();text(0,'Full screen',f?'On':'Off',f);text(1,'Sound',soundOn?'On':'Off',soundOn);text(2,'Picture mode',mode==='auto'?'Auto':mode==='quick'?'Quick':'Smooth');text(3,'Customize');text(4,'Reconnect');text(5,'Close menu');text(6,'Exit')}
 var mx=-1,my=-1,lastMove=0,lastStep=0,ax=0,ay=0,spent=false,told2=0;
 // Remotes come in three kinds, and some TVs can switch between them at any time, so every press is judged afresh:
 // keys: arrow buttons send keys. push: arrow buttons nudge a pointer, always exactly along one axis. free: a real pointer (air mouse,
@@ -1638,7 +1670,11 @@ var mx=-1,my=-1,lastMove=0,lastStep=0,ax=0,ay=0,spent=false,told2=0;
 var TV=!/Macintosh|Windows NT|CrOS/.test(navigator.userAgent)||/[?&]tv/.test(location.search);
 var CTL={keys:'arrow buttons',push:'arrow buttons that move a pointer',free:'pointer'},ctl=TV?'push':'free',diag=[],straight=0,keyAt=0,okAt=0,clickAt=0,twin=false,pend=0;
 try{var kc=localStorage.getItem('ctl');if(CTL[kc])ctl=kc}catch(e){}
-function cursor(){document.body.style.cursor=(shown()||SEAT||listOn())&&ctl==='free'?'':'none'}
+// Outside full screen the pointer shows whenever it moves, whatever the remote is, so that the browser's own buttons can be reached.
+var movedAt=0,ptrTimer=0;
+function cursor(){document.body.style.cursor=(shown()||SEAT||listOn())&&ctl==='free'||!isFull()&&Date.now()-movedAt<4000?'':'none'}
+function moved(){movedAt=Date.now();cursor();clearTimeout(ptrTimer);ptrTimer=setTimeout(cursor,4100)}
+document.addEventListener('fullscreenchange',moved);document.addEventListener('webkitfullscreenchange',moved);
 function under(){var e=document.elementFromPoint(mx,my),set=custom?rw:bt;if(e)for(var i=0;i<set.length;i++)if(set[i].contains(e))return i;return -1}
 function setCtl(c){if(c===ctl)return;ctl=c;note('remote: '+c);try{localStorage.setItem('ctl',c)}catch(e){}cursor();if(!shown())return;
  if(c==='free'){var i=under();if(i>=0)pick(i)}else pick(sel<0?0:sel)}
@@ -1660,14 +1696,14 @@ function push(dx,dy){var d=Date.now(),fresh=d-lastMove>220;if(told2<16){told2++;
 function move(side,fwd){if(custom){if(side)change(fwd?1:-1);else pick(sel+(fwd?1:-1))}else if(side)pick(sel+(fwd?1:-1));else{hide();spent=true}}
 // Browsers also report a move when the page changes under a still pointer, so compare positions.
 document.addEventListener('mousemove',function(e){var far=Math.abs(e.clientX-mx)+Math.abs(e.clientY-my);if(mx<0){mx=e.clientX;my=e.clientY;return}
- if(far<(ctl==='free'&&!TV?4:Math.max(1,PW/960)))return;var dx=e.clientX-mx,dy=e.clientY-my,now=Date.now();mx=e.clientX;my=e.clientY;
+ if(far<(ctl==='free'&&!TV?4:Math.max(1,PW/960)))return;var dx=e.clientX-mx,dy=e.clientY-my,now=Date.now();mx=e.clientX;my=e.clientY;moved();
  if(now-keyAt<400)return;        // this TV sends a key and moves its pointer for the same press
  var k=kind(dx,dy,now);setCtl(k);
  if(k==='free'){lastMove=now;clearTimeout(pend);pend=0;if(SEAT||listOn()&&!shown()){cursor();return}if(shown())stay();else show();return}
  if(!twin)return push(dx,dy);
  if(!pend)pend=setTimeout(function(){pend=0;twin=false;push(dx,dy)},130)});      // no key came along: the TV has changed its mode
 document.addEventListener('touchstart',function(e){var p=e.touches&&e.touches[0];if(!p||LOOK.ctl===1)return;mx=p.clientX;my=p.clientY;keyAt=Date.now();setCtl('free')});
-function choose(i){
+function choose(i){if(!custom&&i===6)return leave();
  if(custom){var o=opts[i];if(o.k==='done'){customize(false);return pick(3)}
   if(o.k==='reset'){LOOK={accent:0,size:0,pos:0,glass:0,clock:1,anim:1,dev:0,ctl:0,tell:0};sync=0;keep();values();return stay()}
   if(o.k==='seat')return seatOpen();if(o.k==='macs')return macChoose();if(o.k==='app'){sel=i;return appGo()}
@@ -1693,7 +1729,9 @@ document.addEventListener('keydown',function(e){var k=e.keyCode,arrow=k>=37&&k<=
  if(SEAT){if(arrow)seatMove(k===37||k===39,k>38);else if(ok)seatNext();else if(back)seatClose();return e.preventDefault()}
  if(listOn()&&!shown()&&(ok||arrow||back&&choosing)){if(ok)macGo();else if(back)macClose();else if(k===38||k===40)macPick(msel+(k===40?1:-1));else if(!choosing)show();return e.preventDefault()}
  if(shown()){if(sel<0)sel=0;if(arrow){if(custom)move(k===37||k===39,k>38);else pick(sel+(k>38?1:-1))}else if(ok)choose(sel);else if(back){if(custom){customize(false);pick(3)}else hide()}else used=false}
- else if(ok&&!armed)full();else if(ok||arrow)show();else if(k===48||k===96)setMode('quick');else used=false;
+ else if(ok&&!armed)full();else if(ok||arrow)show();else if(k===48||k===96)setMode('quick');
+ else if(back){used=isFull();setFull(false);show();pick(6)}     // the way out: full screen first, and Exit is ready to press
+ else used=false;
  if(used)e.preventDefault()});
 icon('tv');setInterval(function(){if(shown()){label();fitMenu()}},10000);
 fit();

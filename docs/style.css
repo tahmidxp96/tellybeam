@@ -20,5 +20,7 @@ details{border-top:1px solid var(--line);padding:6px 0}summary{cursor:pointer;fo
 .scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:16px}th,td{text-align:left;vertical-align:top;padding:12px 16px 12px 0;border-bottom:1px solid var(--line)}
 footer{background:var(--night);color:#b4bddb}footer a{color:#fff;margin-right:22px;display:inline-block;padding:8px 0}:focus-visible{outline:3px solid var(--coral);outline-offset:3px}
 article{max-width:760px;margin:auto}article h2{margin-top:44px;font-size:28px}
+ul{padding-left:1.2em;margin:0 0 16px}li{margin:0 0 8px}.shot{border-radius:14px;border:1px solid var(--line);max-width:420px;width:100%;justify-self:center}
+.stairs{display:flex;align-items:flex-end;gap:8px;height:300px;list-style:none;margin:0;padding:0}.stairs li{flex:1;height:var(--h);margin:0;padding:12px 6px;border-radius:10px 10px 0 0;background:var(--blue);color:#fff;font-size:13px;line-height:1.35;text-align:center}.stairs b{display:block;font-size:16px}
 @media(max-width:820px){.hero,.two,.steps{grid-template-columns:minmax(0,1fr)}.tv{margin-left:-6px}.hero>div:first-child{padding-bottom:0}.lane{flex-direction:column}nav a:not(.brand){font-size:15px}.steps li{max-width:460px}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}

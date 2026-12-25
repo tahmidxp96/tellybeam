@@ -6,10 +6,10 @@ struct Device: Codable, Identifiable, Equatable {
     var id: String, name: String, print: String, added: Date, seen: Date, ip: String
 }
 
-/// A device that asks to watch. Both screens show the number, so that the person can tell that it is really their TV asking.
+/// A device that asks to watch.
 struct Ask: Identifiable, Equatable {
     enum Answer { case wait, yes, no }
-    let id: String, name: String, ip: String, number: String, at: Double
+    let id: String, name: String, ip: String, at: Double
     var answer = Answer.wait
 }
 

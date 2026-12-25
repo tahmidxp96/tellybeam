@@ -22,7 +22,7 @@ No Apple TV, no cable, no dongle, and nothing to install on the TV.
 ## Start in a minute
 
 1. Open TellyBeam on the Mac and click **Start Casting**.
-2. On the TV, open the web browser and go to the address TellyBeam shows.
+2. On the TV, open the web browser and go to the address TellyBeam shows. The first time, type the 4-digit code on the TV or click **Allow** on the Mac.
 3. Press **OK** on the remote for sound and full screen.
 
 The Mac and the TV must be on the same network.
@@ -41,11 +41,35 @@ The Mac and the TV must be on the same network.
 | **Sound on the TV** | The Mac's sound plays on the TV, and the Mac can mute itself meanwhile. |
 | **Auto mode** | Quick while you use the mouse or type, then smooth video with matched sound when you sit back. |
 | **Sharp text** | In quick mode only the parts of the screen that changed are sent, text first. |
-| **Adapts to your Wi-Fi** | Steps between 1080p and 540p as the connection changes, and suggests what would help. |
+| **Adjusts to your Wi-Fi** | Picture and sound quality change by themselves as the network does. [More](#quality-that-adjusts-itself) |
+| **Only the TVs you allow** | A new TV needs the code or your click on the Mac. You see who is connected and can cut anyone off. [More](#privacy-and-security) |
 | **Works with the remote** | A menu made for arrows and OK. It also handles remotes that move a mouse pointer. |
 | **Viewing angle match** | For panels that look washed out from the side: match five gray boxes from your seat, and the picture is corrected for it. |
 | **Full Mac menus** | Start, stop and change the picture mode from the top menu, the menu bar icon or the keyboard. |
 | **Finds your Mac again** | If the Mac's address changes, a saved TV page looks for it on your network. |
+
+## Quality that adjusts itself
+
+TellyBeam keeps checking how well the TV keeps up, and moves between these steps by itself. Smooth video uses:
+
+| 1080p | 1080p | 1080p | 720p | 720p | 540p |
+|:---:|:---:|:---:|:---:|:---:|:---:|
+| 10 Mbps | 6 Mbps | 4 Mbps | 2.5 Mbps | 1.5 Mbps | 0.9 Mbps |
+
+- **Sound goes first.** On a slow network it is packed to about a quarter of its size, and the picture waits for it.
+- **Text stays sharp.** A still page keeps its detail and gives up smoothness instead. In quick mode, the picture sharpens as soon as it stops moving.
+- **It goes back up** once the network has been steady for a while.
+- **With more than one TV,** the slowest one decides the quality.
+
+## Privacy and security
+
+- **You decide who watches.** A new TV gets in only with the 4-digit code from the Mac, or when you click **Allow** there. After that it connects by itself.
+- **See who is connected.** The Mac lists every device. **Disconnect** cuts one off at once, and **Remove** makes it ask again.
+- **Each TV has its own key.** The Mac stores only a fingerprint of it, and a copied key is refused while the real TV is watching.
+- **Closed to outsiders.** Guessing the code stops after a few tries, and other websites and addresses outside your network are refused.
+- **It stays at home.** The picture never goes through the internet, and there is no account. The only outside contact is the daily check for updates, which you can turn off.
+
+**What it doesn't protect:** the stream is not encrypted, because TV browsers refuse the kind of certificate a home app can make for itself. Someone who can listen in on your network could see the picture or copy a key, so use a network you trust. The Mac's name is visible to devices on your network while you cast. The options under **Other Ways to Cast** don't use the code or Allow.
 
 ## Install
 
@@ -84,8 +108,7 @@ The Mac serves one web page on your own network and the TV opens it. The picture
 
 ## Good to know
 
-- **You decide who watches.** A new device needs the 4-digit code, and then you click **Allow** on the Mac. The Mac lists the devices, and you can disconnect or remove them at any time.
-- **Use it on a network you trust.** The stream is not encrypted, so someone who can listen in on your network could see it.
+- **Use it on a network you trust.** The stream is not encrypted. See [Privacy and security](#privacy-and-security).
 - **Protected video stays black.** Netflix, Apple TV and similar services block screen capture. Use the TV's own app for those.
 - **Not for fast games.** There is always some delay.
 - **The second screen uses an undocumented part of macOS,** so a macOS update could break it.

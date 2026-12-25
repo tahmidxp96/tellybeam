@@ -134,8 +134,14 @@ Measured with `node tests/slow_net.js APP quick|auto good|slow|verylow|stalls`, 
 - While a piece of sound is held up, pictures wait (`soundIsLate`). Sound that ran out, and video pieces that take nearly as long to arrive as they play, now lower the quality at once.
 
 ## Who may watch (2.12)
-Every path except the page shell, its icon and `/who` needs a key: 256 random bits in an HttpOnly, SameSite cookie. The Mac stores only its SHA-256 (`Trust.swift`). A key is made at `/CODE` or `/pair/ask` and starts to work when
-the person at the Mac clicks Allow; both screens show the same number. Allowed devices need no code. Cutting or removing a device closes its open connections. One key works from one address at a time.
-Also: only local addresses may connect, few connections without a key and only for 15 s, 10 wrong codes per address and 40 in all, no foreign host names or sites, hardened runtime, log readable by its owner only.
+Every path except the page shell, its icon and `/who` needs a key: 256 random bits in an HttpOnly, SameSite cookie. The Mac stores only its SHA-256 (`Trust.swift`). A key is made at `/pair` and starts to work when
+the person at the Mac clicks Allow, or when the code from the Mac is typed on that page. One of the two is enough (2.13; 2.12 asked for both). Allowed devices need neither. Cutting or removing a device closes its open connections. One key works from one address at a time.
+Also: only local addresses may connect, few connections without a key and only for 15 s, 5 wrong codes per address and 20 in all (a 0.2% chance per cast to guess it; Allow still works after that), no foreign host names or sites, hardened runtime, log readable by its owner only.
 Not covered: HTTP is not encrypted, so someone who can listen in on the network can see the picture and copy a key. TVs reject home-made certificates, and scripts get no Web Crypto on plain HTTP. Checks: `node tests/security.js APP`.
 The code was switched on once for everybody at the first start of 2.12.
+
+## Getting out of the TV page (2.13)
+- Pages left open by 2.11 or older got "403" from 2.12 and stayed on their "Casting was restarted" screen; pressing the Mac's name did nothing, as it was at the same address. `/hi` now answers 404 to strangers, which makes old pages load again, and `macOpen` always acts while the page is off.
+- Exit (menu, and the screen shown when no Mac casts) stops everything and leaves a plain page that catches no keys. Back leaves full screen and opens the menu on Exit; a second Back closes the menu.
+- Steps on the way in use `location.replace`, so the browser's own Back never lands on the approval page, which would send it in again.
+- Outside full screen the pointer shows whenever it moves. Checks: `node tests/old_page.js OLDAPP NEWAPP`.
