@@ -211,9 +211,19 @@ private extension String { var capitalizedFirst: String { prefix(1).uppercased()
 
 struct ContentView: View {
     @ObservedObject var m: Model
+    @ObservedObject var up: Updater
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            if let u = up.ready, m.state == .idle {
+                card {
+                    HStack {
+                        Label("TellyBeam \(u.version) is ready", systemImage: "arrow.down.circle.fill")
+                        Spacer()
+                        Button("Install…") { up.ask() }.disabled(up.busy)
+                    }
+                }
+            }
             switch m.state {
             case .idle: picker
             case .connecting(let n): status("Starting \(n)…", m.extend ? "Adding the second screen. This Mac may flicker briefly." : "If macOS asks what to share, choose your entire screen.", busy: true)
@@ -455,6 +465,7 @@ private struct ModeCard: View {
 
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
     let model = Model()
+    private(set) lazy var updater = Updater(model)
     var window: NSWindow!
     private var item: NSStatusItem!
     private var watching: Set<AnyCancellable> = []
@@ -466,7 +477,7 @@ private struct ModeCard: View {
         window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         window.title = "TellyBeam"
         window.isReleasedWhenClosed = false
-        let host = NSHostingController(rootView: ContentView(m: model))
+        let host = NSHostingController(rootView: ContentView(m: model, up: updater))
         host.sizingOptions = [.preferredContentSize]     // grow and shrink with the content
         window.contentViewController = host
         window.center()
@@ -486,6 +497,8 @@ private struct ModeCard: View {
         model.$message.filter { !$0.isEmpty }.receive(on: RunLoop.main).sink { [weak self] _ in MainActor.assumeIsolated { self?.showWindow(nil) } }.store(in: &watching)
         showWindow(nil)
         model.launch()
+        updater.start()
+        model.$state.filter { $0 == .idle }.receive(on: RunLoop.main).sink { [weak self] _ in MainActor.assumeIsolated { self?.updater.askWhenFree() } }.store(in: &watching)
     }
 
     // MARK: menus
@@ -521,7 +534,7 @@ private struct ModeCard: View {
                                  entry("Report a Problem…", #selector(openIssues(_:))), .separator(),
                                  entry("Open Screen Recording Settings…", #selector(openPermission(_:))), entry("Show Log in Finder", #selector(showLog(_:)))])
         let bar = NSMenu()
-        for m in [menu("TellyBeam", [entry("About TellyBeam", #selector(showAbout(_:))), entry("Check for Updates…", #selector(openReleases(_:))), .separator(),
+        for m in [menu("TellyBeam", [entry("About TellyBeam", #selector(showAbout(_:))), own("Check for Updates…", #selector(checkUpdates(_:))), own("Check for Updates Automatically", #selector(toggleUpdates(_:))), .separator(),
                                       services, .separator(),
                                       entry("Hide TellyBeam", #selector(NSApplication.hide(_:)), "h"),
                                       entry("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
@@ -583,6 +596,7 @@ private struct ModeCard: View {
             items.forEach { sub.addItem($0) }; top.submenu = sub; menu.addItem(top)
         }
         menu.addItem(.separator())
+        if updater.ready != nil { menu.addItem(own("", #selector(checkUpdates(_:)))) }
         let open = menu.addItem(withTitle: "Open TellyBeam", action: #selector(showWindow(_:)), keyEquivalent: ""); open.target = self
         menu.addItem(withTitle: "Quit TellyBeam", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
     }
@@ -593,6 +607,8 @@ private struct ModeCard: View {
         if i.action == #selector(startSecond(_:)) { i.state = model.state != .idle && model.extend ? .on : .off }
         let tag = i.representedObject as? String
         switch i.action {
+        case #selector(checkUpdates(_:)): i.title = updater.ready.map { "Install TellyBeam \($0.version)…" } ?? "Check for Updates…"
+        case #selector(toggleUpdates(_:)): i.state = updater.automatic ? .on : .off
         case #selector(toggleSound(_:)): i.state = model.sound ? .on : .off
         case #selector(toggleQuiet(_:)): i.state = model.quietMac ? .on : .off
         case #selector(toggleCode(_:)): i.state = model.pageCode ? .on : .off
@@ -605,6 +621,7 @@ private struct ModeCard: View {
         return switch i.action {
         case #selector(toggleSound(_:)), #selector(toggleCode(_:)), #selector(pickScreen(_:)): model.state == .idle
         case #selector(toggleQuiet(_:)): model.sound
+        case #selector(checkUpdates(_:)): !updater.busy
         case #selector(pickMode(_:)), #selector(matchSeat(_:)): model.onTV
         case #selector(toggleAngle(_:)): model.angle.seat != nil
         case #selector(pickAmount(_:)): model.angle.seat != nil && model.angle.on
@@ -615,6 +632,8 @@ private struct ModeCard: View {
         }
     }
 
+    @objc func checkUpdates(_ s: Any?) { updater.check(byHand: true) }
+    @objc func toggleUpdates(_ s: Any?) { updater.automatic.toggle() }
     @objc func toggleSound(_ s: Any?) { model.sound.toggle() }
     @objc func toggleQuiet(_ s: Any?) { model.quietMac.toggle() }
     @objc func toggleCode(_ s: Any?) { model.pageCode.toggle() }
@@ -703,7 +722,7 @@ func commandLine(_ args: [String]) async -> Int32 {
     defer { UserDefaults.standard.set(kept, forKey: "extend"); UserDefaults.standard.set(angle, forKey: "seat") }     // pictures must not change the person's choice
     func shot(_ name: String, dark: Bool, _ set: (Model) -> Void) {
         let m = Model(); set(m)
-        let host = NSHostingView(rootView: ContentView(m: m).background(Color(nsColor: .windowBackgroundColor)).environment(\.controlActiveState, .key))
+        let host = NSHostingView(rootView: ContentView(m: m, up: Updater(m)).background(Color(nsColor: .windowBackgroundColor)).environment(\.controlActiveState, .key))
         let w = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: [.titled], backing: .buffered, defer: false)
         w.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         w.contentView = host
@@ -727,6 +746,9 @@ signal(SIGPIPE, SIG_IGN)
 let args = Array(CommandLine.arguments.dropFirst())
 if args.contains(where: { ["--discover", "--dlna", "--miracast", "--browser"].contains($0) }) {
     Task.detached { exit(await commandLine(args)) }
+    dispatchMain()
+} else if args.contains("--self-update") {
+    Task.detached { exit(await Update.commandLine(args)) }
     dispatchMain()
 } else if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
     MainActor.assumeIsolated { _ = NSApplication.shared; snapshots(args[i + 1]); print(AppDelegate().menuText()) }

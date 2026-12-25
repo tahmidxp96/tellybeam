@@ -120,3 +120,9 @@ Installing needs a browser that offers it. Most refuse on plain http addresses a
 ## Viewing angle fixes (2.7)
 The captured picture is lent to the graphics chip for reading only, and copied first if macOS refuses even that; the log says "Viewing angle on this Mac works" or why it failed.
 Light, Medium and Strong are further apart, and the TV shows a short notice after every change. If WebGL does not start on a TV, its report now includes the reason.
+
+## Updates (2.11)
+`Sources/Updater.swift` follows GitHub's link to the newest release at most about once a day (`updateCheck`), downloads `TellyBeam.zip` and accepts it only if it is signed with
+TellyBeam's certificate (`Update.signer`, the same rule as in `install.sh`), carries the version the release names, and is newer than the running one. The new app is copied beside the old one and
+the two are swapped with `renamex_np(RENAME_SWAP)`, so there is always a complete app in place. If that is refused, `hdiutil` makes a disk image with a link to Applications.
+Copies people build themselves are signed differently and never replace themselves. Checks: `tests/update.sh`.

@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>2.10</string>
+	<string>2.11</string>
 	<key>CFBundleVersion</key>
-	<string>18</string>
+	<string>19</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>
@@ -36,7 +36,7 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>Works only on your own network. Nothing goes to the internet.</string>
+	<string>Your screen stays on your own network.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>TellyBeam finds TVs and wireless displays on your network and streams your screen to them.</string>
 </dict>

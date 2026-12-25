@@ -64,6 +64,8 @@ curl -fsSL https://raw.githubusercontent.com/tahmidxp96/tellybeam/main/install.s
 
 [The script](install.sh) checks the download's checksum and TellyBeam's own signature. macOS doesn't show its "can't check the app" message for files downloaded this way, so read the script first if you want to know what it does.
 
+**Updates:** from version 2.11, TellyBeam checks GitHub once a day, downloads a new version in the background and asks before it closes and installs. It waits until you stop casting. If macOS doesn't let it replace itself, it opens a window where you drag it to Applications. Turn this off with **TellyBeam → Check for Updates Automatically**.
+
 When you first cast, macOS asks for **Screen Recording** permission. Allow it, then reopen TellyBeam.
 
 ## How it works
@@ -78,7 +80,7 @@ flowchart LR
   E -->|speed and stalls| B
 ```
 
-The Mac serves one web page on your own network and the TV opens it. Nothing goes through the internet. [ENGINEERING.md](ENGINEERING.md) has the details.
+The Mac serves one web page on your own network and the TV opens it. The picture never goes through the internet. The only outside contact is the daily check for updates on GitHub. [ENGINEERING.md](ENGINEERING.md) has the details.
 
 ## Good to know
 
