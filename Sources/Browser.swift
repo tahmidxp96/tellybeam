@@ -471,7 +471,7 @@ final class BrowserSession: CastSession {
         }
     }
 
-    /// A new device gets in one of two ways: a person at the Mac clicks Allow, or somebody types the code that only the Mac shows.
+    /// A new device gets in one of two ways: a person at the Mac clicks Allow after comparing the number on the device, or somebody types the code that only the Mac shows.
     private func pair(_ v: Viewer, _ typed: String?, _ parts: [String], _ print: String?, _ agent: String) {
         let now = ProcessInfo.processInfo.systemUptime, html = "text/html; charset=utf-8", what = parts.first
         func say(_ title: String, _ text: String, _ more: String = "") { reply(v, "200 OK", html, pairPage(title, text, more)) }
@@ -516,23 +516,23 @@ final class BrowserSession: CastSession {
             trustNow(Trust.fingerprint(key))
             return reply(v, "302 Found", "text/plain", Data(), "Location: /\r\n" + cookie(key))
         }
-        func page(_ extra: String = "") {
-            let text = open ? "Type the code shown on the Mac, or click Allow there." : "Click Allow in TellyBeam on the Mac."
-            reply(v, "200 OK", html, pairPage("Connect this TV", text, (open ? pairCode : "") + pairWait), extra)
+        func page(_ number: Int, _ extra: String = "") {
+            reply(v, "200 OK", html, pairPage("Connect this TV", "On the Mac, click Allow if it shows this number.", "<div id=\"n\">\(number)</div>" + (open ? pairCode : "") + pairWait), extra)
         }
-        if let print, let a = asks[print], a.answer == .wait { return page() }
+        if let print, let a = asks[print], a.answer == .wait { return page(a.number) }
         if what == "late" { return say("Still there?", "Nobody answered on the Mac.", again) }
         if cut, what != "ask" { return say("Disconnected", "This device was disconnected on the Mac.", again) }
         asks = asks.filter { $0.value.ip != v.ip || $0.value.answer != .wait }
         guard asks.values.filter({ $0.answer == .wait }).count < 3 else { return say("One moment", "Other devices are asking too. Try again in a minute.", again) }
         let key = Trust.newKey(), mark = cut ? print! : Trust.fingerprint(key)
-        let a = Ask(id: UUID().uuidString, name: d?.name ?? Trust.name(agent), ip: v.ip, at: now)
+        let used = Set(asks.values.map(\.number)), number = (10...99).filter { !used.contains($0) }.randomElement()!     // never the same for two devices
+        let a = Ask(id: UUID().uuidString, name: d?.name ?? Trust.name(agent), ip: v.ip, at: now, number: number)
         asks[mark] = a
         logLine("Device \(a.name) at \(a.ip) asks to watch")
         tellAsks()
         q.asyncAfter(deadline: .now() + 121) { self.asks = self.asks.filter { ProcessInfo.processInfo.systemUptime - $0.value.at < 120 }; self.tellAsks() }
         // The key works only once the device is allowed. Scripts cannot read it, and other sites cannot use it.
-        page(cut ? "" : cookie(key))
+        page(number, cut ? "" : cookie(key))
     }
 
     /// Turns the viewer's own reports into one line for the app window.
@@ -1016,7 +1016,7 @@ final class BrowserSession: CastSession {
 private func pairPage(_ title: String, _ text: String, _ more: String) -> Data {
     Data("""
     <!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TellyBeam</title>
-    <style>html{font-size:5.2083vw;-webkit-text-size-adjust:100%}@media(min-aspect-ratio:16/9){html{font-size:9.259vh}}@media(max-aspect-ratio:1/1){html{font-size:12.5vw}}body{margin:0;background:#0b0d14;color:#d5d7de;font:.36rem/1.45 sans-serif;text-align:center;padding:14vh 8% 0}h1{font-size:.8rem;line-height:1.2;color:#fff;margin:0 0 .2rem}p{margin:0 0 .4rem}button,input{font:inherit;color:#111;background:#fff;border:0;border-radius:.16rem;padding:.16rem .5rem;outline:none}input{width:3rem;box-sizing:border-box;padding:.16rem;text-align:center;letter-spacing:.2em}button:focus,input:focus{box-shadow:0 0 0 .07rem #0a84ff}svg{width:1.3rem;height:1.3rem;margin:0 0 .25rem}</style></head>
+    <style>html{font-size:5.2083vw;-webkit-text-size-adjust:100%}@media(min-aspect-ratio:16/9){html{font-size:9.259vh}}@media(max-aspect-ratio:1/1){html{font-size:12.5vw}}body{margin:0;background:#0b0d14;color:#d5d7de;font:.36rem/1.45 sans-serif;text-align:center;padding:14vh 8% 0}h1{font-size:.8rem;line-height:1.2;color:#fff;margin:0 0 .2rem}p{margin:0 0 .4rem}button,input{font:inherit;color:#111;background:#fff;border:0;border-radius:.16rem;padding:.16rem .5rem;outline:none}input{width:3rem;box-sizing:border-box;padding:.16rem;text-align:center;letter-spacing:.2em}button:focus,input:focus{box-shadow:0 0 0 .07rem #0a84ff}svg{width:1.3rem;height:1.3rem;margin:0 0 .25rem}#n{font-size:2.4rem;line-height:1.1;font-weight:bold;letter-spacing:.06em;color:#fff;margin:0 0 .4rem}#u{background:#2a2e3b;color:#fff}</style></head>
     <body><svg viewBox="0 0 100 100"><rect width="100" height="100" rx="23" fill="#296bdb"/><rect x="14" y="23" width="72" height="45" rx="6" fill="#fff"/><rect x="18" y="27" width="64" height="37" rx="3" fill="#1a295c"/><rect x="36" y="74" width="28" height="5" rx="2.5" fill="#fff"/></svg><h1>\(title)</h1><p id="p">\(text)</p>\(more)</body></html>
     """.utf8)
 }
@@ -1026,13 +1026,15 @@ var P=document.getElementById('p');
 function get(u,cb){var x=new XMLHttpRequest();x.open('GET',u);x.timeout=5000;x.onerror=x.ontimeout=function(){cb('')};x.onload=function(){var s='';try{s=JSON.parse(x.responseText).s}catch(e){}cb(s)};x.send()}
 function got(s){if(s==='yes')location.replace('/');else if(s==='no')location.replace('/pair');else if(s==='gone')location.replace('/pair/late');else if(s==='cookie')P.innerHTML='This browser blocks cookies. Allow them in its settings, then open this page again.';else return false;return true}
 function ask(){get('/pair/state?'+Date.now(),function(s){if(!got(s))setTimeout(ask,1200)})}
+function typed(){document.getElementById('u').style.display='none';document.getElementById('f').style.display='';document.getElementById('c').focus();P.innerHTML='Type the 4-digit code shown on the Mac, or click Allow there.'}
 function send(){var c=document.getElementById('c'),t=c.value.replace(/[^0-9]/g,'');if(t.length!==4)return false;
- get('/pair/code/'+t+'?'+Date.now(),function(s){if(got(s))return;c.value='';if(s==='closed'){document.getElementById('f').style.display='none';P.innerHTML='Too many wrong codes. Click Allow in TellyBeam on the Mac.'}else P.innerHTML=s==='wrong'?'That is not the code. Look at TellyBeam on the Mac and try again.':'The Mac did not answer. Try again.'});return false}
+ get('/pair/code/'+t+'?'+Date.now(),function(s){if(got(s))return;c.value='';if(s==='closed'){document.getElementById('f').style.display='none';P.innerHTML='Too many wrong codes. On the Mac, click Allow if it shows this number.'}else P.innerHTML=s==='wrong'?'That is not the code. Look at TellyBeam on the Mac and try again.':'The Mac did not answer. Try again.'});return false}
 setTimeout(ask,1200);
 </script>
 """
 private let pairCode = """
-<form id="f" onsubmit="return send()"><input id="c" type="tel" maxlength="4" autocomplete="off" aria-label="Code" autofocus oninput="if(this.value.length===4)send()"> <button>OK</button></form>
+<button id="u" autofocus onclick="typed()">Use a code instead</button>
+<form id="f" style="display:none" onsubmit="return send()"><input id="c" type="tel" maxlength="4" autocomplete="off" aria-label="Code" oninput="if(this.value.length===4)send()"> <button>OK</button></form>
 """
 
 // Written in old-style JavaScript on purpose: TV browsers lag years behind.

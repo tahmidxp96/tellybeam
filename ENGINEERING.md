@@ -201,3 +201,7 @@ It is copied beside the running app and swapped in with one `renamex_np(RENAME_S
 Where the app can't replace itself (opened from the disk image, or no right to change the folder) it offers the download page.
 
 `build.sh --release` makes the zip for updates and `install.sh`, and `TellyBeam.dmg` for people. The update needs the zip and its checksum in every release, under these names. Checks: `tests/update.sh`, which also presses the button through `tests/check_updater.swift`.
+
+## Matching number (2.18)
+A new device shows a random number from 10 to 99, and the Mac shows the same number beside Allow (`Ask.number`). No two waiting requests share one. It tells the person which device is asking; it opens nothing and is no secret.
+The typed code sits behind **Use a code instead**, for when nobody is at the Mac. **Also accept a typed code** turns it off. Its limits are the same as before. Checks: `node tests/security.js APP`.

@@ -10,6 +10,8 @@ struct Device: Codable, Identifiable, Equatable {
 struct Ask: Identifiable, Equatable {
     enum Answer { case wait, yes, no }
     let id: String, name: String, ip: String, at: Double
+    /// Shown on the device and on the Mac, so that the person can see which device is asking. It opens nothing.
+    let number: Int
     var answer = Answer.wait
 }
 

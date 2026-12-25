@@ -12,7 +12,7 @@ async function run(name,port,code){const flag=code?[]:['--no-code'],dir=fs.mkdte
  a.p.kill();await until(()=>ev('off===true'));a=app(NEW,port,...(code?[]:['--answer','late']),...flag);const c1=await url(a);
  ok(name+': it reaches the connect page by itself',!!await until(()=>ev("/Connect this TV/.test(document.body.textContent)")),await ev('location.href+document.body.innerText.slice(0,200)'));
  fs.writeFileSync(path.join(os.tmpdir(),'connect-'+port+'.png'),Buffer.from((await send('Page.captureScreenshot')).result.data,'base64'));
- if(code){const type=async c=>{await ev("document.getElementById('c').value='"+c+"';document.querySelector('button').click()");await wait(500)};await type(c1==='1111'?'2222':'1111');ok(name+': a wrong code says so',await ev("/not the code/.test(document.body.textContent)"));await type(c1)}
+ if(code){const type=async c=>{await ev("document.getElementById('c').value='"+c+"';document.querySelector('#f button').click()");await wait(500)};await type(c1==='1111'?'2222':'1111');ok(name+': a wrong code says so',await ev("/not the code/.test(document.body.textContent)"));await type(c1)}
  ok(name+(code?': plays after typing the code, no click':': plays after Allow, no code'),!!await until(()=>ev("location.pathname==='/'&&"+plays)));
  await ev("window.same=1;off=true;macOpen(location.host)");ok(name+': pressing the Mac at the same address opens it',!!await until(()=>ev("!window.same&&"+plays)));
  const mouse=(x,y)=>send('Input.dispatchMouseEvent',{type:'mouseMoved',x,y}),key=async(k,c)=>{await send('Input.dispatchKeyEvent',{type:'rawKeyDown',key:k,windowsVirtualKeyCode:c});await send('Input.dispatchKeyEvent',{type:'keyUp',key:k,windowsVirtualKeyCode:c})};

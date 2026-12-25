@@ -387,7 +387,7 @@ struct ContentView: View {
                 Divider()
                 row("Mute this Mac while casting", $m.quietMac).disabled(!m.sound)
                 Divider()
-                row("Connect new TVs with a code", $m.pageCode)
+                row("Also accept a typed code", $m.pageCode)
                 if !m.pageCode {
                     Label("A new TV connects only when you click Allow on this Mac.", systemImage: "eye")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -432,7 +432,14 @@ struct ContentView: View {
     private func asking(_ a: Ask) -> some View {
         card {
             Label("\(a.name) wants to watch this Mac", systemImage: "hand.raised.fill").font(.headline).fixedSize(horizontal: false, vertical: true)
-            Text(m.asks.count > 1 ? "More than one device is asking, so check the name and address: \(a.ip)." : "Allow it only if you just opened TellyBeam on this TV. Address \(a.ip).").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 14) {
+                Text(String(a.number)).font(.system(size: 34, weight: .bold, design: .rounded)).monospacedDigit().accessibilityLabel("Number \(a.number)")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Does the TV show this number?").fontWeight(.medium)
+                    Text("If not, someone else is asking.").font(.callout).foregroundStyle(.secondary).help("Address \(a.ip)")
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Button("Don't Allow") { m.answer(a, allow: false) }
                 Spacer()
@@ -534,10 +541,10 @@ struct ContentView: View {
                         .font(.callout).foregroundStyle(.secondary)
                 }
             } else {
-                Text("Open this address in the TV's web browser. " + (m.code.isEmpty ? "The first time, click Allow here." : "The first time, type the code on the TV or click Allow here.") + "").fixedSize(horizontal: false, vertical: true)
+                Text("Open this address in the TV's web browser. The first time, the TV shows a number. Click Allow here if it matches.").fixedSize(horizontal: false, vertical: true)
             }
             if !on { address(on) }
-            if !on || m.extend || !m.sound {
+            if m.asks.isEmpty, !on || m.extend || !m.sound {
                 VStack(alignment: .leading, spacing: 8) {
                     if !on { tip("av.remote", "Then press OK on the remote for sound and full screen.") }
                     if m.extend { tip("macwindow.on.rectangle", "Drag windows past the right edge of this Mac's screen.") }
@@ -568,9 +575,9 @@ struct ContentView: View {
             if !m.code.isEmpty {
                 Divider()
                 HStack {
-                    Text("Code for a new TV").foregroundStyle(.secondary)
+                    Text("Or type this code on the TV").foregroundStyle(.secondary)
                     Spacer()
-                    Text(m.code).font(.system(size: on ? 15 : 24, weight: .semibold, design: .monospaced)).textSelection(.enabled)
+                    Text(m.code).font(.system(size: 15, weight: .semibold, design: .monospaced)).textSelection(.enabled)
                 }
                 .accessibilityElement(children: .combine)
             }
@@ -953,7 +960,7 @@ func commandLine(_ args: [String]) async -> Int32 {
         s.ownTrust = true           // the command line never touches the devices allowed in the app
         let ses = target.session(s), web = ses as? BrowserSession
         // For the checks, there is nobody to click: --answer yes|once|no
-        web?.onAsks = { [weak web] l in for a in l { logLine("ASK \(a.name)"); if let w = value("--answer") { Task { try await Task.sleep(nanoseconds: w == "late" ? 5_000_000_000 : 0); web?.answer(a.id, allow: w != "no", forGood: w != "once") } } } }
+        web?.onAsks = { [weak web] l in for a in l { logLine("ASK \(a.name)"); logLine("NUMBER \(a.number) \(a.ip)"); if let w = value("--answer") { Task { try await Task.sleep(nanoseconds: w == "late" ? 5_000_000_000 : 0); web?.answer(a.id, allow: w != "no", forGood: w != "once") } } } }
         web?.onGuests = { g in logLine("GUESTS " + g.map { "\($0.name)=\($0.connected ? "on" : $0.cut ? "cut" : "off")\($0.once ? " once" : "")" }.joined(separator: ", "));
             for (flag, act) in [("--cut", web?.cut), ("--forget", web?.forget)] { if let t = value(flag).flatMap(Double.init), let d = g.first(where: \.connected), once.insert(flag).inserted { Task { try await Task.sleep(nanoseconds: UInt64(t * 1e9)); act?(d.id) } } } }
         web?.setNew(value("--new") ?? "")      // test: a newer version is out
@@ -1026,11 +1033,13 @@ func commandLine(_ args: [String]) async -> Int32 {
     shot("12-compare", dark: false) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"; $0.pane = .angle; $0.angle = ViewingAngle(); $0.startMatch() }
     shot("13-compare-last", dark: true) { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"; $0.pane = .angle; $0.angle = ViewingAngle(); $0.startMatch(); while $0.match?.last == false { $0.pick($0.match!.pictures[0] > $0.match!.pictures[1] ? 1 : 2) } }
     let tv = BrowserSession.Guest(id: "1", name: "Sony BRAVIA 4K GB", ip: "192.168.0.20", connected: true, cut: false, once: false)
-    shot("9-asks", dark: false) { $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.asks = [Ask(id: "a", name: "Sony BRAVIA 4K GB", ip: "192.168.0.20", at: 0)] }
+    shot("9-asks", dark: false) { $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.asks = [Ask(id: "a", name: "Sony BRAVIA 4K GB", ip: "192.168.0.20", at: 0, number: 47)] }
     shot("10-devices", dark: true) { $0.pane = .devices; $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode: about 0.05 s behind"
         $0.guests = [tv, .init(id: "2", name: "Android, tx90pro", ip: "192.168.0.21", connected: false, cut: true, once: false), .init(id: "3", name: "iPad", ip: "192.168.0.22", connected: false, cut: false, once: true)] }
     let two = [Device(id: "1", name: "Sony BRAVIA 4K GB", print: "", added: Date(), seen: Date(timeIntervalSinceNow: -7200), ip: ""), Device(id: "2", name: "Android, tx90pro", print: "", added: Date(), seen: Date(timeIntervalSinceNow: -400000), ip: "")]
+    shot("25-asks-two", dark: true) { $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.asks = [Ask(id: "a", name: "Sony BRAVIA 4K GB", ip: "192.168.0.20", at: 0, number: 47), Ask(id: "b", name: "Android, tx90pro", ip: "192.168.0.21", at: 1, number: 82)] }
     // The longest pages, to see that they fit.
+    shot("26-asks-three", dark: false, new: "9.9") { $0.extend = true; $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.asks = [47, 82, 15].map { Ask(id: "\($0)", name: "Sony BRAVIA 4K GB", ip: "192.168.0.\($0)", at: 0, number: $0) } }
     shot("19-longest-idle", dark: true, new: "9.9") { $0.extend = true; $0.pageCode = false; $0.devices = two; $0.angle = ViewingAngle(on: true, tuned: true, level: 0.2, side: -1) }
     shot("20-others", dark: true) { $0.pane = .others }
     shot("21-another", dark: false) { $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode."; $0.pane = .another }

@@ -22,7 +22,7 @@ No Apple TV, no cable, no dongle, and nothing to install on the TV.
 ## Start in a minute
 
 1. Open TellyBeam on the Mac and click **Start Casting**.
-2. On the TV, open the web browser and go to the address TellyBeam shows. The first time, type the 4-digit code on the TV or click **Allow** on the Mac.
+2. On the TV, open the web browser and go to the address TellyBeam shows. The first time, the TV shows a number: click **Allow** on the Mac if it matches. There is nothing to type.
 3. Press **OK** on the remote for sound and full screen.
 
 The Mac and the TV must be on the same network.
@@ -42,7 +42,7 @@ The Mac and the TV must be on the same network.
 | **Auto mode** | Quick while you use the mouse or type, then smooth video with matched sound when you sit back. If the TV's video player stumbles, quick pictures take over until it works again. |
 | **Sharp text** | In quick mode only the parts of the screen that changed are sent, text first. |
 | **Adjusts to your Wi-Fi** | Picture and sound quality change by themselves as the network does. [More](#quality-that-adjusts-itself) |
-| **Only the TVs you allow** | A new TV needs the code or your click on the Mac. You see who is connected and can cut anyone off. [More](#privacy-and-security) |
+| **Only the TVs you allow** | A new TV shows a number, and gets in when you click Allow next to the same number on the Mac. You see who is connected and can cut anyone off. [More](#privacy-and-security) |
 | **Works with the remote** | A menu made for arrows and OK. It also handles remotes that move a mouse pointer. |
 | **Viewing angle** (experimental) | For panels that look washed out from the side: say where you sit, then choose between pictures 1 and 2 on the TV from the Mac. A switch in the window turns it off and on. |
 | **Full Mac menus** | Start, stop and change the picture mode from the top menu, the menu bar icon or the keyboard. |
@@ -66,7 +66,7 @@ TellyBeam keeps checking how well the TV keeps up, and moves between these steps
 
 ## Privacy and security
 
-- **You decide who watches.** A new TV gets in only with the 4-digit code from the Mac, or when you click **Allow** there. After that it connects by itself.
+- **You decide who watches.** A new TV shows a number, and the Mac shows the same one with **Allow** next to it. If someone else on your network asks, their number is different. When you aren't near the Mac, you can type its 4-digit code on the TV instead, or turn that off. After that the TV connects by itself.
 - **See who is connected.** The Mac lists every device. **Disconnect** cuts one off at once, and **Remove** makes it ask again.
 - **Each TV has its own key.** The Mac stores only a fingerprint of it, and a copied key is refused while the real TV is watching.
 - **Closed to outsiders.** Guessing the code stops after a few tries, and other websites and addresses outside your network are refused.
