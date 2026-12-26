@@ -1,4 +1,4 @@
-# TellyBeam
+# Beltoile
 
 > Free, open-source (MIT) Mac app that casts a Mac's screen and sound to a TV through the TV's own web browser, or uses the TV as a wireless second screen. No Apple TV, cable or dongle, and nothing to install on the TV.
 
@@ -6,13 +6,13 @@
 - Used so far on a Sony Android TV and an Android TV box. Other TVs may work but have not been tried.
 - Limits: some delay, so not for fast games. The stream is not encrypted. Netflix and similar services show black. Not notarized by Apple.
 - If the TV has AirPlay, try that first. It is built into the Mac.
-- TellyBeam is not Telebeam, which is a receiver app for Android TV.
+- Beltoile was called TellyBeam up to version 2.20.
 
 ## Pages
 
-- [Home, install and questions](https://tahmidxp96.github.io/tellybeam/)
-- [Ways to cast a Mac to a TV without Apple TV](https://tahmidxp96.github.io/tellybeam/cast-mac-to-tv-without-apple-tv.html)
-- [Use a TV as a wireless second monitor for a Mac](https://tahmidxp96.github.io/tellybeam/tv-as-second-monitor-mac.html)
-- [Miracast on a Mac](https://tahmidxp96.github.io/tellybeam/miracast-on-mac.html)
-- [Source code](https://github.com/tahmidxp96/tellybeam)
-- [Download](https://github.com/tahmidxp96/tellybeam/releases/latest/download/TellyBeam.dmg)
+- [Home, install and questions](https://tahmidxp96.github.io/beltoile/)
+- [Ways to cast a Mac to a TV without Apple TV](https://tahmidxp96.github.io/beltoile/cast-mac-to-tv-without-apple-tv.html)
+- [Use a TV as a wireless second monitor for a Mac](https://tahmidxp96.github.io/beltoile/tv-as-second-monitor-mac.html)
+- [Miracast on a Mac](https://tahmidxp96.github.io/beltoile/miracast-on-mac.html)
+- [Source code](https://github.com/tahmidxp96/beltoile)
+- [Download](https://github.com/tahmidxp96/beltoile/releases/latest/download/Beltoile.dmg)

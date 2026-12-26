@@ -1,4 +1,4 @@
-// node tests/new_version.js path/to/TellyBeam     The TV says once that a new version is out. Needs Google Chrome.
+// node tests/new_version.js path/to/Beltoile     The TV says once that a new version is out. Needs Google Chrome.
 const {spawn}=require('child_process'),fs=require('fs'),os=require('os'),path=require('path'),A=process.argv[2],P=+(process.argv[3]||18380),slp=ms=>new Promise(r=>setTimeout(r,ms));
 const lan=[].concat(...Object.values(os.networkInterfaces())).find(x=>x.family==='IPv4'&&!x.internal).address;
 let bad=0,log='';const ok=(n,x,y)=>{console.log(x?'ok  ':'BAD ',n,y===undefined?'':y);if(!x)bad++};

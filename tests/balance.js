@@ -1,4 +1,4 @@
-// Pretend TVs with one weakness each. TellyBeam has to find the real reason and leave the rest alone. node tests/balance.js APP [PORT]   (needs Chrome)
+// Pretend TVs with one weakness each. Beltoile has to find the real reason and leave the rest alone. node tests/balance.js APP [PORT]   (needs Chrome)
 const {spawn}=require('child_process'),fs=require('fs'),os=require('os'),path=require('path'),net=require('net');
 const [APP,PORT='18910']=process.argv.slice(2),P=+PORT,wait=ms=>new Promise(r=>setTimeout(r,ms)),dir=fs.mkdtempSync(path.join(os.tmpdir(),'balance-')),kids=[];let bad=0;
 const ok=(n,c,x='')=>{console.log((c?'ok   ':'BAD  ')+n+(c?'':'  '+x));if(!c)bad++};

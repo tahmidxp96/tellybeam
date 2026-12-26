@@ -1,4 +1,4 @@
-// node tests/no_black.js path/to/TellyBeam     Two viewers, one better than the other, switch between quick and smooth: no frame may be empty. Needs Google Chrome.
+// node tests/no_black.js path/to/Beltoile     Two viewers, one better than the other, switch between quick and smooth: no frame may be empty. Needs Google Chrome.
 const {spawn}=require('child_process'),fs=require('fs'),os=require('os'),path=require('path'),A=process.argv[2],P=+(process.argv[3]||18360),slp=ms=>new Promise(r=>setTimeout(r,ms));
 const lan=[].concat(...Object.values(os.networkInterfaces())).find(x=>x.family==='IPv4'&&!x.internal).address;
 let bad=0,log='';const ok=(n,x,y)=>{console.log(x?'ok  ':'BAD ',n,y===undefined?'':y);if(!x)bad++};

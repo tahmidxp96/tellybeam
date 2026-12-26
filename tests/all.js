@@ -1,11 +1,13 @@
 // Runs the checks that a change can affect, side by side but never more than the Mac can carry, and prints only what failed.
 // node tests/all.js [all | name ...]    Without a name: by the files changed since the last commit. SCRATCH: folder with old211, modes3.js and dev.js, if there is one.
 const {spawn,execSync}=require('child_process'),fs=require('fs'),os=require('os'),path=require('path');
-process.chdir(path.join(__dirname,'..'));const APP=(process.env.APP||(fs.existsSync('dist/TellyBeam.app')?'dist/TellyBeam.app':'TellyBeam.app')),A=path.resolve(APP,'Contents/MacOS/TellyBeam'),S=process.env.SCRATCH||'',T=fs.mkdtempSync(path.join(os.tmpdir(),'all-'));
+process.chdir(path.join(__dirname,'..'));const APP=(process.env.APP||(fs.existsSync('dist/Beltoile.app')?'dist/Beltoile.app':'Beltoile.app')),A=path.resolve(APP,'Contents/MacOS/Beltoile'),S=process.env.SCRATCH||'',T=fs.mkdtempSync(path.join(os.tmpdir(),'all-'));
 const page='Browser',video='Browser|Pipeline|Quality|FMP4',quick='Browser|Tiles|Quality|Pipeline',js=(f,...a)=>['node',['tests/'+f,A,...a]];
 // name, load (browsers and apps at once), sources it covers, command, what the output has to hold when it does not judge itself
 const tests=[['tiles',1,'Tiles',['sh',['-c',`printf 'import Foundation\\nenum PointerFeed { typealias Send = (Data, @escaping () -> Void) -> Void }\\n' > ${T}/s.swift && swiftc -O -parse-as-library Sources/Tiles.swift ${T}/s.swift tests/check_tiles.swift -o ${T}/tiles && ${T}/tiles`]],/checks bad: 0 [^]*moves bad: 0/],
  ['quality',1,'Quality',['sh',['-c',`swiftc -O -parse-as-library Sources/Quality.swift tests/check_quality.swift -o ${T}/q && ${T}/q`]]],
+ ['header',1,'SPS|Pipeline',['sh',['-c',`swiftc -O -parse-as-library Sources/SPS.swift tests/check_sps.swift -o ${T}/sps && ${T}/sps ${T}`]]],
+ ['settings',1,'Rename',['sh',['-c',`swiftc Sources/Rename.swift tests/check_rename.swift -parse-as-library -o ${T}/rename && ${T}/rename`]]],
  ['sound',1,'LightSound|MacSound',['sh',['tests/sound.sh']]],['update',2,'Updater|main',['sh',['tests/update.sh',APP]]],
  ['receivers',2,'DLNA|Miracast|Pipeline|TSMuxer',['sh',['tests/run.sh',APP]],/dlna exit 0[^]*miracast exit 0[^]*'lost': 0/],
  ['no_black',2,video,js('no_black.js')],['new_version',1,page,js('new_version.js')],['bad_decoder',2,video,js('bad_decoder.js','18280')],['awake',1,page,js('awake.js')],['pairing',1,'Browser|Trust|main',js('pairing.js')],

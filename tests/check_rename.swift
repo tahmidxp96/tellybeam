@@ -1,5 +1,6 @@
 // swiftc Sources/Rename.swift tests/check_rename.swift -parse-as-library -o /tmp/check && /tmp/check
 import Foundation
+enum Update { static func blocked(_ u: URL) -> String? { nil } }      // the real one is in Updater.swift
 @main struct Check {
     static func main() {
         let a = "local.test.old", b = "local.test.new", new = UserDefaults(suiteName: b)!

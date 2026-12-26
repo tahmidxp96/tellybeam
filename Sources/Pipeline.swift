@@ -186,7 +186,7 @@ final class Pipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         } else {
             // The extra screen cannot be seen on the Mac, so it cannot be clicked in the macOS prompt.
             guard !again else { throw CastError("The screen is not available.") }
-            guard !s.extended else { throw CastError("macOS did not let TellyBeam read the second screen. Stop, reopen the app and try again.") }
+            guard !s.extended else { throw CastError("macOS did not let Beltoile read the second screen. Stop, reopen the app and try again.") }
             filter = try await ScreenPicker.choose()
         }
         let c = SCStreamConfiguration()
@@ -326,7 +326,7 @@ final class Pipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                 var p: UnsafePointer<UInt8>?, n = 0
                 CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: i, parameterSetPointerOut: &p,
                     parameterSetSizeOut: &n, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
-                if let p { sets[i] = Array(UnsafeBufferPointer(start: p, count: n)) }
+                if let p { sets[i] = Array(UnsafeBufferPointer(start: p, count: n)); if i == 0 { sets[0] = SPS.inOrder(sets[0]) } }
             }
             guard sets[0].count > 3, !sets[1].isEmpty else { return }
             return onVideo(id, VideoFrame(avcc: raw, key: key, time: sb.presentationTimeStamp.seconds, sps: sets[0], pps: sets[1]))
@@ -339,7 +339,7 @@ final class Pipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                 var p: UnsafePointer<UInt8>?, n = 0
                 CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: i, parameterSetPointerOut: &p,
                     parameterSetSizeOut: &n, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
-                if let p { au += [0, 0, 0, 1]; au += UnsafeBufferPointer(start: p, count: n) }
+                if let p { let set = Array(UnsafeBufferPointer(start: p, count: n)); au += [0, 0, 0, 1]; au += i == 0 ? SPS.inOrder(set) : set }
             }
         }
         var i = 0

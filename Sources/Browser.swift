@@ -228,7 +228,7 @@ final class BrowserSession: CastSession {
     private static func icon(_ size: Int) -> Data? {
         if let d = icons[size] { return d }
         let out = NSMutableData()
-        guard let u = Bundle.main.url(forResource: "TellyBeamIcon", withExtension: "icns"), let src = CGImageSourceCreateWithURL(u as CFURL, nil) else { return nil }
+        guard let u = Bundle.main.url(forResource: "BeltoileIcon", withExtension: "icns"), let src = CGImageSourceCreateWithURL(u as CFURL, nil) else { return nil }
         let best = (0..<CGImageSourceGetCount(src)).max { a, b in
             func w(_ i: Int) -> Int { ((CGImageSourceCopyPropertiesAtIndex(src, i, nil) as? [CFString: Any])?[kCGImagePropertyPixelWidth] as? Int) ?? 0 }; return w(a) < w(b) } ?? 0
         guard let img = CGImageSourceCreateThumbnailAtIndex(src, best, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: size] as CFDictionary),
@@ -359,7 +359,7 @@ final class BrowserSession: CastSession {
             let b = IPv4Address(host).map { Array($0.rawValue) } ?? [0, 0]
             let near = b[0] == 10 || b[0] == 127 || b[0] == 192 && b[1] == 168 || b[0] == 172 && (16...31).contains(b[1]) || b[0] == 169 && b[1] == 254
             guard near || from.isEmpty else { return reply(v, "403 Forbidden", "text/plain", "") }
-            return reply(v, "200 OK", "application/json", (try? JSONSerialization.data(withJSONObject: ["tellybeam": 1, "castmirror": 1, "id": Self.macID, "name": Self.macName])) ?? Data(), from.isEmpty ? "" : "Access-Control-Allow-Origin: \(from)\r\n")
+            return reply(v, "200 OK", "application/json", (try? JSONSerialization.data(withJSONObject: ["beltoile": 1, "tellybeam": 1, "castmirror": 1, "id": Self.macID, "name": Self.macName])) ?? Data(), from.isEmpty ? "" : "Access-Control-Allow-Origin: \(from)\r\n")
         }
         func header(_ k: String) -> String { request.components(separatedBy: "\r\n").dropFirst().first { $0.lowercased().hasPrefix(k + ":") }?.dropFirst(k.count + 1).trimmingCharacters(in: .whitespaces) ?? "" }
         // Refuse host names, so that a web site cannot point its own name here, and requests that come from another site's page.
@@ -389,7 +389,7 @@ final class BrowserSession: CastSession {
             reply(v, "200 OK", "text/cache-manifest", Data("CACHE MANIFEST\n# \(pageVersion)\nNETWORK:\n*\n".utf8))
         case "app.webmanifest":
             let icons = [192, 512].map { ["src": "icon.png?\($0)", "sizes": "\($0)x\($0)", "type": "image/png"] }
-            let about: [String: Any] = ["name": "TellyBeam", "short_name": "TellyBeam", "start_url": "./", "scope": "./", "display": "fullscreen", "orientation": "landscape",
+            let about: [String: Any] = ["name": "Beltoile", "short_name": "Beltoile", "start_url": "./", "scope": "./", "display": "fullscreen", "orientation": "landscape",
                                         "background_color": "#000000", "theme_color": "#000000", "icons": icons]
             reply(v, "200 OK", "application/manifest+json", (try? JSONSerialization.data(withJSONObject: about)) ?? Data())
         case "icon.png":
@@ -1144,7 +1144,7 @@ final class BrowserSession: CastSession {
 
 private func pairPage(_ title: String, _ text: String, _ more: String) -> Data {
     Data("""
-    <!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TellyBeam</title>
+    <!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Beltoile</title>
     <style>html{font-size:5.2083vw;-webkit-text-size-adjust:100%}@media(min-aspect-ratio:16/9){html{font-size:9.259vh}}@media(max-aspect-ratio:1/1){html{font-size:12.5vw}}body{margin:0;background:#0b0d14;color:#d5d7de;font:.36rem/1.45 sans-serif;text-align:center;padding:14vh 8% 0}h1{font-size:.8rem;line-height:1.2;color:#fff;margin:0 0 .2rem}p{margin:0 0 .4rem}button,input{font:inherit;color:#111;background:#fff;border:0;border-radius:.16rem;padding:.16rem .5rem;outline:none}input{width:3rem;box-sizing:border-box;padding:.16rem;text-align:center;letter-spacing:.2em}button:focus,input:focus{box-shadow:0 0 0 .07rem #0a84ff}svg{width:1.3rem;height:1.3rem;margin:0 0 .25rem}#n{font-size:2.4rem;line-height:1.1;font-weight:bold;letter-spacing:.06em;color:#fff;margin:0 0 .4rem}#u{background:#2a2e3b;color:#fff}</style></head>
     <body><svg viewBox="0 0 100 100"><rect width="100" height="100" rx="23" fill="#296bdb"/><rect x="14" y="23" width="72" height="45" rx="6" fill="#fff"/><rect x="18" y="27" width="64" height="37" rx="3" fill="#1a295c"/><rect x="36" y="74" width="28" height="5" rx="2.5" fill="#fff"/></svg><h1>\(title)</h1><p id="p">\(text)</p>\(more)</body></html>
     """.utf8)
@@ -1157,7 +1157,7 @@ function got(s){if(s==='yes')location.replace('/');else if(s==='no')location.rep
 function ask(){get('/pair/state?'+Date.now(),function(s){if(!got(s))setTimeout(ask,1200)})}
 function typed(){document.getElementById('u').style.display='none';document.getElementById('f').style.display='';document.getElementById('c').focus();P.innerHTML='Type the 4-digit code shown on the Mac, or click Allow there.'}
 function send(){var c=document.getElementById('c'),t=c.value.replace(/[^0-9]/g,'');if(t.length!==4)return false;
- get('/pair/code/'+t+'?'+Date.now(),function(s){if(got(s))return;c.value='';if(s==='closed'){document.getElementById('f').style.display='none';P.innerHTML='Too many wrong codes. On the Mac, click Allow if it shows this number.'}else P.innerHTML=s==='wrong'?'That is not the code. Look at TellyBeam on the Mac and try again.':'The Mac did not answer. Try again.'});return false}
+ get('/pair/code/'+t+'?'+Date.now(),function(s){if(got(s))return;c.value='';if(s==='closed'){document.getElementById('f').style.display='none';P.innerHTML='Too many wrong codes. On the Mac, click Allow if it shows this number.'}else P.innerHTML=s==='wrong'?'That is not the code. Look at Beltoile on the Mac and try again.':'The Mac did not answer. Try again.'});return false}
 setTimeout(ask,1200);
 </script>
 """
@@ -1172,7 +1172,7 @@ private let pageVersion = String(viewerPage.utf8.reduce(UInt64(5381)) { $0 &* 33
 /// Where the page can be, best first. A TV looks for Macs on all of these.
 private let webPorts: [UInt16] = [8080, 8090, 8888, 8000, 8181, 9090]
 private let viewerPage = """
-<!DOCTYPE html><html lang="en"@M@><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="theme-color" content="#000000"><link rel="manifest" href="@B@/app.webmanifest"><link rel="icon" type="image/png" href="@B@/icon.png?192"><link rel="apple-touch-icon" href="@B@/icon.png?192"><title>TellyBeam</title>
+<!DOCTYPE html><html lang="en"@M@><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="theme-color" content="#000000"><link rel="manifest" href="@B@/app.webmanifest"><link rel="icon" type="image/png" href="@B@/icon.png?192"><link rel="apple-touch-icon" href="@B@/icon.png?192"><title>Beltoile</title>
 <style>/* 1rem is 100 px on a 1920 x 1080 page. fit() keeps that share of the screen on every TV; these rules are the start value. */
 html{font-size:5.2083vw;-webkit-text-size-adjust:100%}@media(min-aspect-ratio:16/9){html{font-size:9.259vh}}@media(max-aspect-ratio:1/1){html{font-size:12.5vw}}
 html,body{margin:0;height:100%;background:#000;overflow:hidden}video,img,canvas{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain}#ptr{width:0;height:0;object-fit:fill;will-change:transform;transition:none;animation:none;pointer-events:none}
@@ -1235,7 +1235,7 @@ html,body{margin:0;height:100%;background:#000;overflow:hidden}video,img,canvas{
 @keyframes okr{0%,44%{opacity:0;stroke-width:9}48%{opacity:.95;stroke-width:7}80%,100%{opacity:0;stroke-width:1}}
 @media (prefers-reduced-motion:reduce){.an #hand,.an #okb,.an #okr{animation:none}}
 </style></head>
-<body><div id="l"><svg width="150" height="150" viewBox="0 0 100 100"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#296bdb"/><stop offset="1" stop-color="#1a295c"/></linearGradient></defs><rect width="100" height="100" rx="23" fill="url(#g)"/><rect x="14" y="23" width="72" height="45" rx="6" fill="#fff"/><rect x="18" y="27" width="64" height="37" rx="3" fill="#121a38"/><rect x="36" y="73" width="29" height="5" rx="2.5" fill="#fff"/><path d="M41.500 32V57L47.500 52L51 60.500L56 58L52 50H60Z" fill="#fff"/></svg><p>TellyBeam</p></div><video id="v" muted playsinline></video><canvas id="c" width="1920" height="1080" style="visibility:hidden"></canvas><img id="i" alt="" style="visibility:hidden"><img id="j" alt="" style="visibility:hidden"><canvas id="vg" width="16" height="9" style="visibility:hidden"></canvas><img id="ptr" alt="" style="visibility:hidden"><div id="t" class="g in" role="status" aria-live="polite"><div id="ti"></div><div><b id="s">Connecting to your Mac</b><p id="sp"></p></div></div>
+<body><div id="l"><svg width="150" height="150" viewBox="0 0 100 100"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#296bdb"/><stop offset="1" stop-color="#1a295c"/></linearGradient></defs><rect width="100" height="100" rx="23" fill="url(#g)"/><rect x="14" y="23" width="72" height="45" rx="6" fill="#fff"/><rect x="18" y="27" width="64" height="37" rx="3" fill="#121a38"/><rect x="36" y="73" width="29" height="5" rx="2.5" fill="#fff"/><path d="M41.500 32V57L47.500 52L51 60.500L56 58L52 50H60Z" fill="#fff"/></svg><p>Beltoile</p></div><video id="v" muted playsinline></video><canvas id="c" width="1920" height="1080" style="visibility:hidden"></canvas><img id="i" alt="" style="visibility:hidden"><img id="j" alt="" style="visibility:hidden"><canvas id="vg" width="16" height="9" style="visibility:hidden"></canvas><img id="ptr" alt="" style="visibility:hidden"><div id="t" class="g in" role="status" aria-live="polite"><div id="ti"></div><div><b id="s">Connecting to your Mac</b><p id="sp"></p></div></div>
 <div id="o" style="display:none"><svg width="150" height="150" viewBox="0 0 100 100"><defs><linearGradient id="g2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#296bdb"/><stop offset="1" stop-color="#1a295c"/></linearGradient></defs><rect width="100" height="100" rx="23" fill="url(#g2)"/><rect x="14" y="23" width="72" height="45" rx="6" fill="#fff"/><rect x="18" y="27" width="64" height="37" rx="3" fill="#121a38"/><rect x="36" y="73" width="29" height="5" rx="2.5" fill="#fff"/><path d="M41.500 32V57L47.500 52L51 60.500L56 58L52 50H60Z" fill="#fff"/></svg><h1 id="oh"></h1><p id="o1"></p><p id="o2"></p><p id="o3"></p><div id="ol"></div></div>
 <div id="d" class="g" style="display:none"><div id="dh"><span></span><b></b></div><canvas id="dg"></canvas><pre id="dt"></pre></div><div id="m" style="display:none"><div id="mp" class="g"><div id="mh0"><span id="mt"></span><span id="mc"></span></div><div id="r0"><button id="b0"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg><span></span><b></b></button><button id="b1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.500v5h3.500L12 18.500v-13L7.500 9.500z"/><path class="w" d="M15.500 9a4 4 0 0 1 0 6M18 6.500a8 8 0 0 1 0 11"/><path class="x" d="M16 9.500l5 5M21 9.500l-5 5"/></svg><span></span><b></b></button><button id="b2"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3L5 14h6l-1 7 8-11h-6z"/></svg><span></span><b></b></button><button id="b3"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg><span></span><b></b></button><button id="b4"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4H5v16h5M10 12h10M16.500 8.500L20 12l-3.500 3.500"/></svg><span></span><b></b></button></div><div id="r1" style="display:none"></div><div id="mf"><div id="mv"></div><div id="mh"></div></div><div id="mw"></div></div></div>
 <div id="a" style="display:none"><div id="ac" class="g"><svg viewBox="30 0 140 164"><rect x="38" y="4" width="56" height="140" rx="17" fill="#2b2e38" stroke="#9aa0b0" stroke-width="2"/><circle cx="52" cy="18" r="4" fill="#ff5a4d"/><circle cx="66" cy="58" r="23" fill="#3c404d" stroke="#6d7385" stroke-width="1.500"/><path d="M66 38.500l3.500 4h-7zM66 77.500l3.500-4h-7zM46.500 58l4-3.500v7zM85.500 58l-4-3.500v7z" fill="#c9ccd4"/><circle id="okr" cx="66" cy="58" r="17" fill="none" stroke="#fff"/><circle id="okb" cx="66" cy="58" r="11.500" fill="#fff"/><text x="66" y="61.500" font-size="9.500" font-weight="bold" font-family="sans-serif" text-anchor="middle" fill="#14161c">OK</text><g fill="#5a6070"><circle cx="52" cy="96" r="4.500"/><circle cx="66" cy="96" r="4.500"/><circle cx="80" cy="96" r="4.500"/><circle cx="52" cy="112" r="4.500"/><circle cx="66" cy="112" r="4.500"/><circle cx="80" cy="112" r="4.500"/></g><g id="hand"><g transform="translate(71 63) rotate(-38)" stroke="#14161c" stroke-width="2" stroke-linejoin="round"><path d="M-8 9a8 8 0 0 1 16 0v31c0-9 14-8 14 1 1-8 13-7 13 2 1-7 12-5 12 3v26c0 16-9 25-24 25h-9c-9 0-14-4-19-12l-15-25c-5-9 6-15 12-7z" fill="#fff"/><path d="M8 40v14M22 41v13M35 43v11" fill="none" stroke-linecap="round"/><path d="M-4.500 9.500a4.500 4.500 0 0 1 9 0v3h-9z" fill="#d9dce6" stroke="none"/></g></g></svg><b id="ab"></b><span id="as"></span></div></div>
@@ -1269,7 +1269,7 @@ function live(){el('l').style.visibility='hidden';if(state0==='ok')return;var wa
  else if(was==='new')banner('link','tv','Connected to your Mac',ext?'This TV is the second screen.':'This TV shows a copy of its screen.',4000,0);
  else banner('link','good',was==='player'?'Video is playing again':'Connected again','',2500,1);
  if(cur&&cur.id==='link'&&!cur.ms)done();
- var a=last&&last.app;try{var o=localStorage.getItem('app');if(a){if(o&&o!==a)banner('app','good','TellyBeam was updated','Now version '+a+'.',4000,0);localStorage.setItem('app',a)}}catch(e){}}
+ var a=last&&last.app;try{var o=localStorage.getItem('app');if(a){if(o&&o!==a)banner('app','good','Beltoile was updated','Now version '+a+'.',4000,0);localStorage.setItem('app',a)}}catch(e){}}
 // Browsers allow sound and full screen only after a press, so the page has to ask for one.
 var askedAt=0;
 function press(){var a=el('a'),on=!armed&&state0==='ok'&&!off&&!bye&&!shown()&&!SEAT&&!choosing;if(!on){a.style.display='none';return}
@@ -1303,9 +1303,9 @@ function fresh(o){if(o.v===VER)return;if(ac&&ac.status!==0)try{ac.update();retur
 // The Mac does not know this device, or has disconnected it: go and ask.
 function lost(o,code){if(bye)return;if(code===403||code===404){picRun++;gen++;quiet();if(stop)stop();location.replace('/pair');return}
  if(!off){seatClose();choosing=false;found=[];msel=0;off=true;gen++;picRun++;quiet();if(stop)stop();hush(true);if(state0!=='new')state0='lost'}
- var a=['Not connected to the Mac','On the Mac, open TellyBeam and click Start Casting.','Check that the Mac is awake and on the same network as this TV.','If TellyBeam shows a different address, open that one here.'];
+ var a=['Not connected to the Mac','On the Mac, open Beltoile and click Start Casting.','Check that the Mac is awake and on the same network as this TV.','If Beltoile shows a different address, open that one here.'];
  if(o)a=['Waiting for the Mac\\'s picture','The Mac is connected but is not sending a picture yet.','Wake the Mac\\'s screen, or stop and start casting again.',''];
- else if(code===404)a=['Casting was restarted','TellyBeam now uses another address.','Open the address it shows on the Mac.',''];
+ else if(code===404)a=['Casting was restarted','Beltoile now uses another address.','Open the address it shows on the Mac.',''];
  if(choosing)return;
  el('oh').textContent=a[0];el('o1').textContent=a[1];el('o2').textContent=a[2];el('o3').textContent=a[3];el('o').style.display='block';if(!o){seek();seekKnown()}macList();fitOff()}
 function back(){off=false;clearTimeout(goTimer);seeking=0;if(choosing)macList();else{el('ol').innerHTML='';el('o').style.display='none'}begin(last)}
@@ -1361,7 +1361,7 @@ var TITLE={network:'Slow connection',player:'Picture lowered for this TV',stalle
 // A new version of the Mac app: said once on each TV, and only when nothing else is on top.
 var toldNew='';
 function newVersion(o){if(!o['new']||toldNew===o['new']||!armed||shown())return;toldNew=o['new'];try{if(localStorage.getItem('toldNew')===toldNew)return;localStorage.setItem('toldNew',toldNew)}catch(e){}
- banner('new','good','TellyBeam '+toldNew+' is available','Open TellyBeam on '+(o.macName||'the Mac')+' and click Update.',10000,1)}
+ banner('new','good','Beltoile '+toldNew+' is available','Open Beltoile on '+(o.macName||'the Mac')+' and click Update.',10000,1)}
 function advise(o){newVersion(o);var x=o.tip,d=Date.now();
  if(!x){if(tipText){tipText='';clear('net');banner('net','good','Connection is good again','Full quality is back.',3500,0)}
   // Late without being slow enough for advice: say so when it lasts.
@@ -1565,11 +1565,11 @@ function seek(){if(seeking||!listOn()&&!off)return;var run=seeking=++seekAt;macL
   function ask(){while(busy<32&&jobs.length&&run===seeking){var j=jobs.shift().split(':');if(!((skip||j[2])&&dead[j[0]]))one(j[0]+':'+j[1])}if(!jobs.length&&!busy&&run===seeking){seeking=0;macList();setTimeout(function(){if(off||choosing)seek()},20000)}}
   // An address that stays silent has nobody there, so its other ports are skipped. Some firewalls stay silent too: every third round asks all.
   function one(at){busy++;var x=new XMLHttpRequest(),over=false,t0=Date.now();function end(){if(over)return;over=true;busy--;if(x.status===0&&Date.now()-t0>1300)dead[at.split(':')[0]]=1;ask()}
-   x.open('GET','http://'+at+'/who');x.timeout=1500;x.onerror=x.ontimeout=end;x.onload=function(){var o=null;try{o=JSON.parse(x.responseText)}catch(e){}if(o&&(o.tellybeam||o.castmirror)&&run===seeking)macFound(at,o);end()};try{x.send()}catch(e){end()}}
+   x.open('GET','http://'+at+'/who');x.timeout=1500;x.onerror=x.ontimeout=end;x.onload=function(){var o=null;try{o=JSON.parse(x.responseText)}catch(e){}if(o&&(o.beltoile||o.tellybeam||o.castmirror)&&run===seeking)macFound(at,o);end()};try{x.send()}catch(e){end()}}
   ask()})}
 // Between the rounds: a Mac that starts casting again is mostly where it was, perhaps on another port.
 function seekKnown(){PORTS.forEach(function(p){var at=location.hostname+':'+p,x=new XMLHttpRequest();if(at===location.host)return;x.open('GET','http://'+at+'/who');x.timeout=2500;
- x.onload=function(){var o=null;try{o=JSON.parse(x.responseText)}catch(e){}if(o&&(o.tellybeam||o.castmirror)&&off)macFound(at,o)};try{x.send()}catch(e){}})}
+ x.onload=function(){var o=null;try{o=JSON.parse(x.responseText)}catch(e){}if(o&&(o.beltoile||o.tellybeam||o.castmirror)&&off)macFound(at,o)};try{x.send()}catch(e){}})}
 function macFound(at,o){// One Mac can answer at two addresses, but on two ports it is two copies of the app.
  for(var i=0;i<found.length;i++)if(found[i].id===o.id&&found[i].at.split(':')[1]===at.split(':')[1])return;if(found.length>4)return;found.push({at:at,id:String(o.id),name:String(o.name||'Mac').slice(0,40)});note('found a Mac');
  // The Mac used before has only moved to another address: go there without asking, unless the person is choosing.
@@ -1580,7 +1580,7 @@ function macOpen(at){if(bye)return;if(at===location.host&&!off){if(choosing)macC
 var bye=false;
 function leave(){if(bye)return;note('left the page');var live=!off;setFull(false);off=true;gen++;picRun++;quiet();if(stop)stop();hush(true);try{if(tele)tele.pause()}catch(e){}try{if(ctx)ctx.close()}catch(e){}bye=true;
  for(var i=setTimeout(function(){},0);i>0;i--){clearTimeout(i);clearInterval(i)}
- var d=document;d.open();d.write("<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>TellyBeam</title></head><body style='margin:0;background:#0b0d14;color:#d5d7de;font:"+Math.round(unit*.34)+"px/1.5 sans-serif;text-align:center;padding:22vh 8% 0'><h1 style='color:#fff;margin:0 0 .3em'>You have left TellyBeam</h1><p>Press Back or Home on the remote, or go to another page.</p>"+(live?'<p>The Mac is still casting.</p>':'')+"<button style='font:inherit;padding:.4em 1.2em;margin-top:.8em' onclick='location.reload()'>Watch again</button></body></html>");d.close();
+ var d=document;d.open();d.write("<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Beltoile</title></head><body style='margin:0;background:#0b0d14;color:#d5d7de;font:"+Math.round(unit*.34)+"px/1.5 sans-serif;text-align:center;padding:22vh 8% 0'><h1 style='color:#fff;margin:0 0 .3em'>You have left Beltoile</h1><p>Press Back or Home on the remote, or go to another page.</p>"+(live?'<p>The Mac is still casting.</p>':'')+"<button style='font:inherit;padding:.4em 1.2em;margin-top:.8em' onclick='location.reload()'>Watch again</button></body></html>");d.close();
  if(alone)try{window.close()}catch(e){}}
 function macRows(){var r=found.map(function(m){return {name:m.name,sub:m.at===location.host&&!off?'connected now':m.at,at:m.at}});if(choosing)r.push({name:'Close',sub:'',at:null});if(off)r.push({name:'Exit',sub:'leave this page',at:null,bye:true});return r}
 function macList(){var box=el('ol'),r=macRows(),i,b,sm;box.innerHTML='';if(!off&&!choosing)return;
@@ -1589,14 +1589,14 @@ function macList(){var box=el('ol'),r=macRows(),i,b,sm;box.innerHTML='';if(!off&
  macPick(Math.min(msel,Math.max(0,r.length-1)));fitOff()}
 function macPick(i){var b=el('ol').querySelectorAll('.mac'),n=b.length;if(!n)return;msel=(i+n)%n;for(var k=0;k<n;k++)b[k].className='mac'+(k===msel?' on':'')}
 function macGo(){var r=macRows()[msel];if(!r)return;clearTimeout(goTimer);if(r.bye)return leave();if(!r.at)return macClose();macOpen(r.at)}
-function macChoose(){if(custom)customize(false);if(shown())hide();choosing=true;found=[];msel=0;seeking=0;el('oh').textContent='Macs on this network';el('o1').textContent='Every Mac that is casting with TellyBeam shows up here.';el('o2').textContent=el('o3').textContent='';el('o').style.display='block';cursor();seek();macList()}
+function macChoose(){if(custom)customize(false);if(shown())hide();choosing=true;found=[];msel=0;seeking=0;el('oh').textContent='Macs on this network';el('o1').textContent='Every Mac that is casting with Beltoile shows up here.';el('o2').textContent=el('o3').textContent='';el('o').style.display='block';cursor();seek();macList()}
 function macClose(){choosing=false;seeking=0;el('ol').innerHTML='';if(!off)el('o').style.display='none';else macList();cursor()}
 function macClick(e){var b=el('ol').querySelectorAll('.mac'),i;if(ctl!=='free')return macGo();for(i=0;i<b.length;i++)if(b[i].contains(e.target)){msel=i;return macGo()}}
 // Installing: browsers that can do it offer it through this event. The others only have their own menu for it.
 var offer=null,alone=!!(window.matchMedia&&(matchMedia('(display-mode: standalone)').matches||matchMedia('(display-mode: fullscreen)').matches&&!document.fullscreenElement)||navigator.standalone);
 window.addEventListener('beforeinstallprompt',function(e){e.preventDefault();offer=e});
-window.addEventListener('appinstalled',function(){offer=null;note('installed');banner('app','good','TellyBeam is installed','Open it from the home screen of this TV.',5000,1)});
-function appHow(){var u=navigator.userAgent;if(alone)return 'TellyBeam is installed on this TV.';if(offer)return 'Press OK to install TellyBeam on this TV.';
+window.addEventListener('appinstalled',function(){offer=null;note('installed');banner('app','good','Beltoile is installed','Open it from the home screen of this TV.',5000,1)});
+function appHow(){var u=navigator.userAgent;if(alone)return 'Beltoile is installed on this TV.';if(offer)return 'Press OK to install Beltoile on this TV.';
  if(/Tizen|SMART-TV|SmartTV|Web0S|webOS|Opera TV|OPR\\/.*TV|InettvBrowser|Sony/i.test(u)&&!/Android/.test(u))return 'This browser cannot install pages. Save this page as a bookmark, and it opens from there.';
  if(/Android/.test(u))return 'Open the browser\\'s own menu and choose Add to Home screen or Install.';
  return 'Look for Install or Add to Home screen in the browser\\'s own menu, or save a bookmark.'}
@@ -1802,7 +1802,7 @@ var opts=[{k:'sync',p:0,t:'Sound timing',h:'Use this if sound and picture do not
  {k:'app',p:3,t:'Install on this TV',a:'How',h:''},
  {k:'again',p:4,t:'Picture is stuck',a:'Reconnect',h:'Connects to the Mac again. Press OK.'},
  {k:'reset',p:4,t:'Reset all settings',a:'Reset',h:'Puts all settings on this TV back as they were. Press OK.'},
- {k:'ver',p:4,t:'Version',a:'',h:'The version of TellyBeam on the Mac. This page always matches it.'},
+ {k:'ver',p:4,t:'Version',a:'',h:'The version of Beltoile on the Mac. This page always matches it.'},
  {k:'done',p:-1,t:'Done',h:''}];
 try{var kept=JSON.parse(localStorage.getItem('look')||'{}');for(var kk in LOOK)if(kept[kk]>=0&&kept[kk]<9)LOOK[kk]=kept[kk]|0}catch(e){}
 function dress(){var c=accents[LOOK.accent]||accents[0];document.documentElement.className='s'+LOOK.size+' p'+LOOK.pos+' k'+LOOK.glass+(LOOK.anim?' an':'')+(LOOK.dev?' dv':'')+(custom?' cu':'');
@@ -1890,7 +1890,7 @@ function label(){var d=new Date(),h=d.getHours(),m=d.getMinutes();
  el('mc').textContent=LOOK.clock?h+':'+(m<10?'0':'')+m:'';
  var w=!custom&&last&&last.tip||'';el('mw').textContent=w;el('mw').style.display=w?'':'none';
  var f=isFull();text(0,'Full screen',f?'On':'Off',f);text(1,'Sound',soundOn?'On':'Off',soundOn);text(2,'Picture mode',mode==='auto'?'Auto':mode==='quick'?'Quick':'Smooth');text(3,'Settings');text(4,'Exit');
- el('mv').textContent=!custom&&last&&last.app?'TellyBeam '+last.app:''}
+ el('mv').textContent=!custom&&last&&last.app?'Beltoile '+last.app:''}
 var mx=-1,my=-1,lastMove=0,lastStep=0,ax=0,ay=0,spent=false,told2=0;
 // Remotes come in three kinds, and some TVs can switch between them at any time, so every press is judged afresh:
 // keys: arrow buttons send keys. push: arrow buttons nudge a pointer, always exactly along one axis. free: a real pointer (air mouse,

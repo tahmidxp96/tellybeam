@@ -1,4 +1,4 @@
-// node tests/bad_decoder.js path/to/TellyBeam [port]     A TV whose video decoder refuses to start, for a while or in the middle of a film.
+// node tests/bad_decoder.js path/to/Beltoile [port]     A TV whose video decoder refuses to start, for a while or in the middle of a film.
 // Auto has to stay on, show quick pictures meanwhile, and find its way back to smooth video. Needs Google Chrome.
 const {spawn}=require('child_process'),fs=require('fs'),os=require('os'),path=require('path'),A=process.argv[2],P=+(process.argv[3]||18260),slp=ms=>new Promise(r=>setTimeout(r,ms));
 let log='',bad=0;const a=spawn(A,['--browser','--no-code','--answer','yes','--test-pattern','--port',''+P,'--seconds','90']);a.stderr.on('data',d=>log+=d);

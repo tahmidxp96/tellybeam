@@ -1,4 +1,4 @@
-// node tests/find_mac.js path/to/TellyBeam     The Mac casts again on another port: the TV's open page has to find it, and the Mac still asks. Needs Google Chrome.
+// node tests/find_mac.js path/to/Beltoile     The Mac casts again on another port: the TV's open page has to find it, and the Mac still asks. Needs Google Chrome.
 const {spawn}=require('child_process'),fs=require('fs'),os=require('os'),path=require('path'),A=process.argv[2],P=18300,Q=8181,slp=ms=>new Promise(r=>setTimeout(r,ms)),kids=[];
 let bad=0;const ok=(n,x,y)=>{console.log(x?'ok  ':'BAD ',n,y===undefined?'':y);if(!x)bad++};
 const app=(port,...m)=>{const o={log:''};o.p=spawn(A,['--browser','--test-pattern','--port',''+port,'--seconds','55',...m]);kids.push(o.p);o.p.stderr.on('data',d=>o.log+=d);return o};
@@ -12,7 +12,7 @@ const send=(method,params={})=>new Promise(r=>{w[++id]=r;ws.send(JSON.stringify(
 const till=async(x,s)=>{const T=Date.now();while(Date.now()-T<s*1000){if(await ev(x))return ((Date.now()-T)/1000).toFixed(1)+' s';await slp(100)}return false};
 await send('Page.enable');await send('Page.navigate',{url:'http://127.0.0.1:'+P+'/pair'});let r=await till("typeof state0!=='undefined'&&state0==='ok'",15);ok('the page plays',r,r);
 ok('it knows every port',await ev("[8080,8090,8888,8000,8181,9090].every(function(p){return PORTS.indexOf(p)>=0})"),await ev('PORTS.join()'));
-// Stay on this computer, and leave a TellyBeam alone that the person may be using on the first ports.
+// Stay on this computer, and leave a Beltoile alone that the person may be using on the first ports.
 await ev("PORTS=[8000,8181,9090];USUAL=['127.0.0'];ownNets=function(cb){cb([])};macChoose()");
 r=await till("found.length>1",20);ok('both copies are listed, each with its address',r,await ev("macRows().map(function(m){return m.sub}).join(' | ')"));await ev('macClose()');
 a.p.kill();r=await till("location.port==='"+Q+"'",30);ok('the Mac stops, the page goes to the other port by itself',r,r);

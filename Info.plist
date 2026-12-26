@@ -3,23 +3,23 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDisplayName</key>
-	<string>TellyBeam</string>
+	<string>Beltoile</string>
 	<key>CFBundleExecutable</key>
-	<string>TellyBeam</string>
+	<string>Beltoile</string>
 	<key>CFBundleGetInfoString</key>
 	<string>Shows this Mac on a TV, wirelessly, through the TV's web browser.</string>
 	<key>CFBundleIconFile</key>
-	<string>TellyBeamIcon</string>
+	<string>BeltoileIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>local.tellybeam</string>
 	<key>CFBundleName</key>
-	<string>TellyBeam</string>
+	<string>Beltoile</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>2.20</string>
+	<string>2.21</string>
 	<key>CFBundleVersion</key>
-	<string>28</string>
+	<string>29</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>
@@ -38,6 +38,6 @@
 	<key>NSHumanReadableCopyright</key>
 	<string>Your screen stays on your own network.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>TellyBeam finds TVs and wireless displays on your network and streams your screen to them.</string>
+	<string>Beltoile finds TVs and wireless displays on your network and streams your screen to them.</string>
 </dict>
 </plist>

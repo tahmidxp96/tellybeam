@@ -159,7 +159,7 @@ final class StreamServer {
 }
 
 private let logFile: FileHandle? = {
-    let u = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/TellyBeam.log")
+    let u = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Beltoile.log")
     let size = (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? Int) ?? 0
     if size == 0 || size > 1_000_000 { try? Data().write(to: u) }
     chmod(u.path, 0o600)        // for this user only

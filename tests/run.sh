@@ -1,6 +1,6 @@
 #!/bin/sh
 # End-to-end check with a test pattern against fake receivers. Needs ffmpeg and python3.
-cd "$(dirname "$0")/.."; T=$(mktemp -d); B=${1:-TellyBeam.app}/Contents/MacOS/TellyBeam
+cd "$(dirname "$0")/.."; T=$(mktemp -d); B=${1:-Beltoile.app}/Contents/MacOS/Beltoile
 python3 tests/fake_tv.py $T/dlna.ts 18099 > $T/tv.log 2>&1 & P1=$!
 python3 tests/fake_miracast.py $T/mira.ts > $T/sink.log 2>&1 & P2=$!
 sleep 1

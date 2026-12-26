@@ -1,28 +1,28 @@
 <div align="center">
 
-<img src="docs/img/icon.png" width="112" alt="TellyBeam app icon">
+<img src="docs/img/icon.png" width="112" alt="Beltoile app icon">
 
-# TellyBeam
+# Beltoile
 
 **Free, open-source Mac app that casts your screen and sound to a TV, through the TV's own web browser.**<br>
 Mirror the Mac or use the TV as a wireless second monitor. No Apple TV, no cable, no dongle, and nothing to install on the TV.
 
-[![Latest release](https://img.shields.io/github/v/release/tahmidxp96/tellybeam?style=flat-square&color=1f5fe0&label=release)](https://github.com/tahmidxp96/tellybeam/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/tahmidxp96/tellybeam/total?style=flat-square&color=1f5fe0&label=downloads)](https://github.com/tahmidxp96/tellybeam/releases)
+[![Latest release](https://img.shields.io/github/v/release/tahmidxp96/beltoile?style=flat-square&color=1f5fe0&label=release)](https://github.com/tahmidxp96/beltoile/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/tahmidxp96/beltoile/total?style=flat-square&color=1f5fe0&label=downloads)](https://github.com/tahmidxp96/beltoile/releases)
 ![macOS 14 or later](https://img.shields.io/badge/macOS-14%2B-0c1230?style=flat-square&logo=apple)
 ![Apple silicon and Intel](https://img.shields.io/badge/Mac-Apple%20silicon%20%2B%20Intel-0c1230?style=flat-square)
 ![Written in Swift](https://img.shields.io/badge/Swift-native-ff7a59?style=flat-square&logo=swift&logoColor=white)
 
-[**Download for Mac**](https://github.com/tahmidxp96/tellybeam/releases/latest/download/TellyBeam.dmg) · [Website](https://tahmidxp96.github.io/tellybeam/) · [All the ways to cast a Mac to a TV](https://tahmidxp96.github.io/tellybeam/cast-mac-to-tv-without-apple-tv.html) · [Report a problem](https://github.com/tahmidxp96/tellybeam/issues)
+[**Download for Mac**](https://github.com/tahmidxp96/beltoile/releases/latest/download/Beltoile.dmg) · [Website](https://tahmidxp96.github.io/beltoile/) · [All the ways to cast a Mac to a TV](https://tahmidxp96.github.io/beltoile/cast-mac-to-tv-without-apple-tv.html) · [Report a problem](https://github.com/tahmidxp96/beltoile/issues)
 
-<img src="docs/img/social.png" alt="A TV showing a Mac desktop with TellyBeam's remote-control menu on top">
+<img src="docs/img/social.png" alt="A TV showing a Mac desktop with Beltoile's remote-control menu on top">
 
 </div>
 
 ## Start in a minute
 
-1. Open TellyBeam on the Mac and click **Start Casting**.
-2. On the TV, open the web browser and go to the address TellyBeam shows. The first time, the TV shows a number: click **Allow** on the Mac if it matches. There is nothing to type.
+1. Open Beltoile on the Mac and click **Start Casting**.
+2. On the TV, open the web browser and go to the address Beltoile shows. The first time, the TV shows a number: click **Allow** on the Mac if it matches. There is nothing to type.
 3. Press **OK** on the remote for sound and full screen.
 
 The Mac and the TV must be on the same network.
@@ -52,7 +52,7 @@ The Mac and the TV must be on the same network.
 
 ## Quality that adjusts itself
 
-TellyBeam keeps checking how well the TV keeps up, and moves between these steps by itself. Smooth video uses:
+Beltoile keeps checking how well the TV keeps up, and moves between these steps by itself. Smooth video uses:
 
 | 1080p | 1080p | 1080p | 720p | 720p | 540p |
 |:---:|:---:|:---:|:---:|:---:|:---:|
@@ -63,7 +63,7 @@ TellyBeam keeps checking how well the TV keeps up, and moves between these steps
 - **It always aims for the top.** As soon as your network has room, usually within half a minute, it goes straight back to the best picture, without restarting the video.
 - **Only a real reason lowers it.** A sound gap or a busy moment on a fast network doesn't cost you the 1080p picture.
 - **With more than one TV,** each gets its own resolution and bit rate, for up to four TVs at a time in Smooth. Any more share one.
-- **TellyBeam finds the real bottleneck.** It lowers the picture only while that helps. If a smaller picture is no faster or smoother, the size goes back up.
+- **Beltoile finds the real bottleneck.** It lowers the picture only while that helps. If a smaller picture is no faster or smoother, the size goes back up.
 - **The TV does the work it is good at.** It moves scrolled text and dragged windows itself, so they stay sharp. A TV with power to spare also sharpens video that is smaller than its screen.
 
 ## Privacy and security
@@ -78,24 +78,26 @@ TellyBeam keeps checking how well the TV keeps up, and moves between these steps
 
 ## Install
 
-**Download:** get [TellyBeam.dmg](https://github.com/tahmidxp96/tellybeam/releases/latest/download/TellyBeam.dmg), open it, and drag TellyBeam to Applications.
+**Download:** get [Beltoile.dmg](https://github.com/tahmidxp96/beltoile/releases/latest/download/Beltoile.dmg), open it, and drag Beltoile to Applications.
 
-The first time, macOS says it can't check the app. TellyBeam is not notarized, because that needs a paid Apple developer membership. If you trust it:
+The first time, macOS says it can't check the app. Beltoile is not notarized, because that needs a paid Apple developer membership. If you trust it:
 
-1. Try to open TellyBeam once, then close the message.
+1. Try to open Beltoile once, then close the message.
 2. Go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**.
 
 **Or use Terminal**, for the first install and for updates:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/tahmidxp96/tellybeam/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/tahmidxp96/beltoile/main/install.sh | sh
 ```
 
 [The script](install.sh) checks that the download is complete and undamaged. macOS doesn't show its "can't check the app" message for files downloaded this way, so read the script first if you want to know what it does.
 
-**Updates:** TellyBeam checks GitHub when it opens and every half hour, and tells you when there is a new version. Click **Update**: it downloads the new version from this page's releases and compares it with the checksum published there. Then it asks before it quits, installs the update and opens again. Choose **Later** and it installs when you quit. Turn the check off with **TellyBeam → Check for Updates Automatically**. Versions before 2.17 are replaced by hand once, as in the first install.
+**Updates:** Beltoile checks GitHub when it opens and every half hour, and tells you when there is a new version. Click **Update**: it downloads the new version from this page's releases and compares it with the checksum published there. Then it asks before it quits, installs the update and opens again. Choose **Later** and it installs when you quit. Turn the check off with **Beltoile → Check for Updates Automatically**. Versions before 2.17 are replaced by hand once, as in the first install.
 
-When you first cast, macOS asks for **Screen Recording** permission. Allow it, then reopen TellyBeam.
+Beltoile was called TellyBeam up to version 2.20. Its Update button brings the new name, and keeps your settings, your allowed TVs and the Screen Recording permission.
+
+When you first cast, macOS asks for **Screen Recording** permission. Allow it, then reopen Beltoile.
 
 ## How it works
 
@@ -117,25 +119,25 @@ The Mac serves one web page on your own network and the TV opens it. The picture
 - **Protected video stays black.** Netflix, Apple TV and similar services block screen capture. Use the TV's own app for those.
 - **Not for fast games.** There is always some delay.
 - **The second screen uses an undocumented part of macOS,** so a macOS update could break it.
-- **Tested on few TVs so far:** a Sony Android TV and an Android TV box. If yours works, or doesn't, please [say so in an issue](https://github.com/tahmidxp96/tellybeam/issues).
+- **Tested on few TVs so far:** a Sony Android TV and an Android TV box. If yours works, or doesn't, please [say so in an issue](https://github.com/tahmidxp96/beltoile/issues).
 - **If your TV supports AirPlay, try that first.** It is built into the Mac.
-- **It isn't Miracast.** Macs can't send to a TV's "Screen mirroring" input. [Why, and what works instead](https://tahmidxp96.github.io/tellybeam/miracast-on-mac.html).
+- **It isn't Miracast.** Macs can't send to a TV's "Screen mirroring" input. [Why, and what works instead](https://tahmidxp96.github.io/beltoile/miracast-on-mac.html).
 
 ## Guides
 
-- [How to cast a Mac to a TV without Apple TV](https://tahmidxp96.github.io/tellybeam/cast-mac-to-tv-without-apple-tv.html): five ways compared
-- [How to use a TV as a wireless second monitor for a Mac](https://tahmidxp96.github.io/tellybeam/tv-as-second-monitor-mac.html)
-- [Miracast on a Mac: why it doesn't work, and what does](https://tahmidxp96.github.io/tellybeam/miracast-on-mac.html)
+- [How to cast a Mac to a TV without Apple TV](https://tahmidxp96.github.io/beltoile/cast-mac-to-tv-without-apple-tv.html): five ways compared
+- [How to use a TV as a wireless second monitor for a Mac](https://tahmidxp96.github.io/beltoile/tv-as-second-monitor-mac.html)
+- [Miracast on a Mac: why it doesn't work, and what does](https://tahmidxp96.github.io/beltoile/miracast-on-mac.html)
 
 ## Build it yourself
 
 You need only Apple's Command Line Tools (`xcode-select --install`).
 
 ```sh
-git clone https://github.com/tahmidxp96/tellybeam.git
-cd tellybeam
+git clone https://github.com/tahmidxp96/beltoile.git
+cd beltoile
 ./build.sh
-open TellyBeam.app
+open Beltoile.app
 ```
 
 `./build.sh --release` builds for Apple silicon and Intel. `tests/run.sh` checks casting against simulated receivers and needs ffmpeg.

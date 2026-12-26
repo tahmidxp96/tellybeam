@@ -1,4 +1,4 @@
-// node tests/awake.js path/to/TellyBeam     Quick mode has to keep the screen of the TV on, and let go when the Mac stops. Needs Google Chrome.
+// node tests/awake.js path/to/Beltoile     Quick mode has to keep the screen of the TV on, and let go when the Mac stops. Needs Google Chrome.
 const {spawn,execSync}=require('child_process'),fs=require('fs'),os=require('os'),path=require('path'),A=process.argv[2],P=18320,slp=ms=>new Promise(r=>setTimeout(r,ms));
 let bad=0,log='';const ok=(n,x,y)=>{console.log(x?'ok  ':'BAD ',n,y===undefined?'':y);if(!x)bad++};
 const a=spawn(A,['--browser','--test-pattern','--no-code','--answer','yes','--port',''+P,'--seconds','50']);a.stderr.on('data',d=>log+=d);

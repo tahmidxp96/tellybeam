@@ -2,7 +2,7 @@ import AppKit
 import CryptoKit
 import Security
 
-/// The copy of TellyBeam that this one replaces. After an update it can still be closing, or macOS still lists it for a moment: that is no reason to ask anybody.
+/// The copy of Beltoile that this one replaces. After an update it can still be closing, or macOS still lists it for a moment: that is no reason to ask anybody.
 enum OldSelf {
     static func alive(_ a: NSRunningApplication) -> Bool { !a.isTerminated && (kill(a.processIdentifier, 0) == 0 || errno == EPERM) }
     /// Other copies that are really open.
@@ -26,7 +26,7 @@ enum OldSelf {
 enum Update {
     struct Release { let version: String, page: URL }
     struct Ready { let version: String, app: URL }
-    static let feed = URL(string: "https://github.com/tahmidxp96/tellybeam/releases/latest")!
+    static let feed = URL(string: "https://github.com/tahmidxp96/beltoile/releases/latest")!
     static var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0" }
     static func newer(_ a: String, than b: String) -> Bool { a.compare(b, options: .numeric) == .orderedDescending }
 
@@ -34,7 +34,7 @@ enum Update {
     /// GitHub's API would say the same, but allows only 60 questions an hour from one address, and many homes share one.
     static func find(_ feed: URL = feed) async throws -> Release? {
         var r = URLRequest(url: feed, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-        r.httpMethod = "HEAD"; r.setValue("TellyBeam", forHTTPHeaderField: "User-Agent")
+        r.httpMethod = "HEAD"; r.setValue("Beltoile", forHTTPHeaderField: "User-Agent")
         let (_, answer) = try await URLSession.shared.data(for: r)
         guard (answer as? HTTPURLResponse)?.statusCode == 200, let page = answer.url, page.deletingLastPathComponent().lastPathComponent == "tag",
               page.scheme == feed.scheme, page.host == feed.host else {
@@ -47,17 +47,17 @@ enum Update {
     /// Downloads and unpacks a release, and checks that it is complete and what it says.
     static func fetch(_ r: Release) async throws -> Ready {
         let from = r.page.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("download/\(r.page.lastPathComponent)")
-        async let zip = get(from.appendingPathComponent("TellyBeam.zip"), most: 200_000_000)
-        async let list = get(from.appendingPathComponent("TellyBeam.zip.sha256"), most: 10_000)
+        async let zip = get(from.appendingPathComponent("Beltoile.zip"), most: 200_000_000)
+        async let list = get(from.appendingPathComponent("Beltoile.zip.sha256"), most: 10_000)
         let (data, sums) = try await (zip, list)
         let wanted = String(decoding: sums, as: UTF8.self).split(whereSeparator: \.isWhitespace).first.map { $0.lowercased() } ?? ""
         guard wanted.count == 64, wanted == SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() else {
             throw CastError("The download doesn't match its checksum on GitHub, so it was not installed. Try again later.")
         }
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("TellyBeam-update-\(UUID().uuidString)")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("Beltoile-update-\(UUID().uuidString)")
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let file = dir.appendingPathComponent("update.zip"), app = dir.appendingPathComponent("new/TellyBeam.app")
+            let file = dir.appendingPathComponent("update.zip"), app = dir.appendingPathComponent("new/Beltoile.app")
             try data.write(to: file)
             try await run("/usr/bin/ditto", ["-x", "-k", file.path, dir.appendingPathComponent("new").path])
             guard intact(app) else { throw CastError("The update is damaged, so it was not installed.") }
@@ -75,7 +75,7 @@ enum Update {
         return try Data(contentsOf: file)
     }
 
-    /// Every file of the app is as it was signed, whoever signed it, and it is TellyBeam.
+    /// Every file of the app is as it was signed, whoever signed it, and it is Beltoile.
     private static func intact(_ app: URL) -> Bool { passes(app, "identifier \"local.tellybeam\"") }
     private static func passes(_ app: URL, _ rule: String) -> Bool {
         var r: SecRequirement?
@@ -97,14 +97,14 @@ enum Update {
 
     /// Why this copy cannot replace itself, or nil. A copy opened straight from the disk image or Downloads runs from a read-only place.
     static func blocked(_ app: URL = Bundle.main.bundleURL) -> String? {
-        if app.path.contains("/AppTranslocation/") || app.path.hasPrefix("/Volumes/") { return "Move TellyBeam to Applications first, then open it from there." }
-        return FileManager.default.isWritableFile(atPath: app.deletingLastPathComponent().path) ? nil : "This account may not change the folder TellyBeam is in."
+        if app.path.contains("/AppTranslocation/") || app.path.hasPrefix("/Volumes/") { return "Move Beltoile to Applications first, then open it from there." }
+        return FileManager.default.isWritableFile(atPath: app.deletingLastPathComponent().path) ? nil : "This account may not change the folder Beltoile is in."
     }
 
     /// Puts the new app where this one is, in one step: there is always a complete app in place. Throws when macOS does not allow it.
     static func install(_ r: Ready, over old: URL = Bundle.main.bundleURL) throws {
         if let why = blocked(old) { throw CastError(why) }
-        let side = old.deletingLastPathComponent().appendingPathComponent(".TellyBeam-update-\(getpid()).app")
+        let side = old.deletingLastPathComponent().appendingPathComponent(".Beltoile-update-\(getpid()).app")
         defer { try? FileManager.default.removeItem(at: side) }       // after the swap this is the old version
         try? FileManager.default.removeItem(at: side)
         try FileManager.default.copyItem(at: r.app, to: side)
@@ -116,9 +116,9 @@ enum Update {
     static func discard(_ r: Ready) { try? FileManager.default.removeItem(at: r.app.deletingLastPathComponent().deletingLastPathComponent()) }
 
     /// Opens the app again as soon as this process has ended. -n: else macOS may show another copy that is open instead.
-    static func reopenAfterQuit(_ extra: [String] = []) {
+    static func reopenAfterQuit(_ extra: [String] = [], at app: String = Bundle.main.bundlePath) {
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", "n=0; while kill -0 \"$1\" 2>/dev/null && [ $n -lt 150 ]; do sleep 0.2; n=$((n+1)); done; shift; exec /usr/bin/open -n \"$@\"", "sh", "\(getpid())", Bundle.main.bundlePath] + (extra.isEmpty ? ["--args", "--replaces", "\(getpid())"] : extra)
+        p.arguments = ["-c", "n=0; while kill -0 \"$1\" 2>/dev/null && [ $n -lt 150 ]; do sleep 0.2; n=$((n+1)); done; shift; exec /usr/bin/open -n \"$@\"", "sh", "\(getpid())", app] + (extra.isEmpty ? ["--args", "--replaces", "\(getpid())"] : extra)
         try? p.run()
     }
 
@@ -179,7 +179,7 @@ enum Update {
         timer = Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { _ in MainActor.assumeIsolated { self.checkIfDue() } }
     }
 
-    /// When TellyBeam opens and every half hour after that. It is one small question to GitHub, without anything about this Mac.
+    /// When Beltoile opens and every half hour after that. It is one small question to GitHub, without anything about this Mac.
     private func checkIfDue(_ least: Double = 1500) {
         let last = UserDefaults.standard.object(forKey: "updateCheck") as? Date ?? .distantPast
         if automatic, step == .none, abs(last.timeIntervalSinceNow) > least { check(byHand: false) }
@@ -199,7 +199,7 @@ enum Update {
                 try await look(); busy = false
                 if let r = found { logLine("Update: \(r.version) is available") }
                 if !byHand { return whenFree() }
-                if found != nil { ask() } else { say("TellyBeam is up to date", "Version \(Update.version) is the newest.") }
+                if found != nil { ask() } else { say("Beltoile is up to date", "Version \(Update.version) is the newest.") }
             } catch {
                 busy = false
                 logLine("Update: \(error.localizedDescription)")
@@ -220,8 +220,8 @@ enum Update {
         guard let r = found else { return }
         UserDefaults.standard.set(r.version, forKey: "updateAsked")
         let a = NSAlert()
-        a.messageText = "TellyBeam \(r.version) is available"
-        a.informativeText = "You have \(Update.version). TellyBeam downloads the update, quits, installs it and opens again by itself."
+        a.messageText = "Beltoile \(r.version) is available"
+        a.informativeText = "You have \(Update.version). Beltoile downloads the update, quits, installs it and opens again by itself."
         a.addButton(withTitle: "Update and Reopen"); a.addButton(withTitle: "Later"); a.addButton(withTitle: "What's New")
         NSApp.activate()
         switch a.runModal() {
@@ -241,7 +241,7 @@ enum Update {
             defer { busy = false }
             do {
                 try await look()
-                guard let r = found else { step = .none; return say("TellyBeam is up to date", "Version \(Update.version) is the newest.") }
+                guard let r = found else { step = .none; return say("Beltoile is up to date", "Version \(Update.version) is the newest.") }
                 logLine("Update: downloading \(r.version)")
                 let new = try await Update.fetch(r)
                 logLine("Update: \(r.version) matches its checksum")
@@ -252,17 +252,17 @@ enum Update {
             } catch {
                 step = .none
                 logLine("Update: \(error.localizedDescription)")
-                say("Couldn't update TellyBeam", error.localizedDescription + "\n\nYou still have version \(Update.version).")
+                say("Couldn't update Beltoile", error.localizedDescription + "\n\nYou still have version \(Update.version).")
             }
         }
     }
 
-    /// Always asks before TellyBeam closes, unless the person has just agreed to exactly that.
+    /// Always asks before Beltoile closes, unless the person has just agreed to exactly that.
     private func confirm() {
         guard let r = ready, step == .waiting else { return }
         let casting = model.state != .idle, a = NSAlert()
-        a.messageText = "Quit TellyBeam and update?"
-        a.informativeText = "TellyBeam \(r.version) is downloaded. TellyBeam quits, installs it and opens again by itself." + (casting ? " This stops casting, so start it again afterwards." : "")
+        a.messageText = "Quit Beltoile and update?"
+        a.informativeText = "Beltoile \(r.version) is downloaded. Beltoile quits, installs it and opens again by itself." + (casting ? " This stops casting, so start it again afterwards." : "")
         a.addButton(withTitle: "Quit and Update"); a.addButton(withTitle: "Later")
         NSApp.activate()
         guard a.runModal() == .alertFirstButtonReturn else { putOff = casting; return }
@@ -272,7 +272,7 @@ enum Update {
     private func goAhead() -> Bool {
         let a = NSAlert()
         a.messageText = "macOS will ask for Screen Recording again"
-        a.informativeText = "This version is signed differently. After the update, turn on TellyBeam in System Settings > Privacy & Security > Screen & System Audio Recording once more."
+        a.informativeText = "This version is signed differently. After the update, turn on Beltoile in System Settings > Privacy & Security > Screen & System Audio Recording once more."
         a.addButton(withTitle: "Update"); a.addButton(withTitle: "Cancel")
         NSApp.activate()
         return a.runModal() == .alertFirstButtonReturn
@@ -290,7 +290,7 @@ enum Update {
         } catch {
             Update.discard(r); ready = nil; step = .none; quitting = false
             logLine("Update: could not replace the app, \(error.localizedDescription)")
-            byHand("macOS didn't let TellyBeam replace itself.")
+            byHand("macOS didn't let Beltoile replace itself.")
         }
     }
 
@@ -303,8 +303,8 @@ enum Update {
 
     private func byHand(_ why: String) {
         let a = NSAlert()
-        a.messageText = "Update TellyBeam by hand"
-        a.informativeText = why + "\n\nThe download page has TellyBeam.dmg. Quit TellyBeam, open the disk image and drag the new version to Applications."
+        a.messageText = "Update Beltoile by hand"
+        a.informativeText = why + "\n\nThe download page has Beltoile.dmg. Quit Beltoile, open the disk image and drag the new version to Applications."
         a.addButton(withTitle: "Open Download Page"); a.addButton(withTitle: "Later")
         NSApp.activate()
         if a.runModal() == .alertFirstButtonReturn { openPage() }

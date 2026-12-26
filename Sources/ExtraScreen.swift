@@ -20,7 +20,7 @@ enum ScreenChanges {
 }
 
 enum ExtraScreen {
-    static let name = "TellyBeam TV"
+    static let name = "Beltoile TV"
 
     /// Adds the extra screen and waits until macOS has put it on the desktop and finished rearranging.
     static func add() async throws -> VirtualDisplay {

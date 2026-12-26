@@ -77,7 +77,7 @@ enum DLNA {
         }
         if !sent {
             throw CastError(lastErr == EHOSTUNREACH
-                ? "macOS is blocking local network access. Turn on TellyBeam in System Settings > Privacy & Security > Local Network."
+                ? "macOS is blocking local network access. Turn on Beltoile in System Settings > Privacy & Security > Local Network."
                 : "Could not search the network. Are you connected to Wi-Fi or Ethernet?")
         }
         return found
@@ -186,7 +186,7 @@ final class DLNASession: CastSession {
                 }
             } catch is CancellationError { throw CancellationError() } catch is URLError {
                 // Some sets crash and reboot when told to play. Never retry into that.
-                throw CastError("The TV stopped responding when asked to play, and may be restarting. TellyBeam has stopped trying. If this repeats, this TV can't play the stream; use HDMI instead.")
+                throw CastError("The TV stopped responding when asked to play, and may be restarting. Beltoile has stopped trying. If this repeats, this TV can't play the stream; use HDMI instead.")
             } catch {
                 logLine("  \(error.localizedDescription)")
                 if firstError == nil { firstError = error }   // later formats are less likely, so less telling

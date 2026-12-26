@@ -68,7 +68,7 @@ func miracastEndpoint(_ host: String) -> NWEndpoint { .hostPort(host: NWEndpoint
     @Published var angle = ViewingAngle.saved {
         didSet { guard angle != oldValue else { return }; ViewingAngle.saved = angle; (session as? BrowserSession)?.setAngle(angle) }
     }
-    /// A newer version of TellyBeam, or empty. The TV shows it once.
+    /// A newer version of Beltoile, or empty. The TV shows it once.
     @Published var newVersion = "" { didSet { (session as? BrowserSession)?.setNew(newVersion) } }
     @Published var angleWork = ""
     @Published var angleNote = ""
@@ -172,7 +172,7 @@ func miracastEndpoint(_ host: String) -> NWEndpoint { .hostPort(host: NWEndpoint
                 if extend {
                     guard CGPreflightScreenCaptureAccess() else {
                         CGRequestScreenCaptureAccess()
-                        throw CastError("A second screen needs Screen Recording permission. Turn on TellyBeam in System Settings > Privacy & Security > Screen & System Audio Recording, then reopen the app.")
+                        throw CastError("A second screen needs Screen Recording permission. Turn on Beltoile in System Settings > Privacy & Security > Screen & System Audio Recording, then reopen the app.")
                     }
                     let v = try await ExtraScreen.add()
                     extra = v
@@ -288,16 +288,16 @@ struct ContentView: View {
         if let u = up.found {
             card {
                 HStack {
-                    Label("TellyBeam \(u.version) is available", systemImage: "arrow.down.circle.fill")
+                    Label("Beltoile \(u.version) is available", systemImage: "arrow.down.circle.fill")
                     Spacer()
                     switch up.step {
-                    case .none: Button("Update") { up.update() }.help("Downloads it from GitHub, then closes and opens TellyBeam")
+                    case .none: Button("Update") { up.update() }.help("Downloads it from GitHub, then closes and opens Beltoile")
                     case .loading: ProgressView().controlSize(.small); Text("Downloading…").foregroundStyle(.secondary)
-                    case .waiting: Button("Quit and Update") { up.update() }.help("Quits TellyBeam, installs the update and opens it again")
+                    case .waiting: Button("Quit and Update") { up.update() }.help("Quits Beltoile, installs the update and opens it again")
                     case .installing: ProgressView().controlSize(.small); Text("Installing…").foregroundStyle(.secondary)
                     }
                 }
-                if up.step == .waiting { Text("Downloaded. It also installs when you quit TellyBeam.").font(.callout).foregroundStyle(.secondary) }
+                if up.step == .waiting { Text("Downloaded. It also installs when you quit Beltoile.").font(.callout).foregroundStyle(.secondary) }
             }
         }
         switch m.state {
@@ -721,9 +721,9 @@ private struct ModeCard: View {
     func applicationDidFinishLaunching(_ n: Notification) {
         NSApp.mainMenu = menuBar()
         // The Dock can keep showing an older saved icon, so hand it the current one.
-        if let u = Bundle.main.url(forResource: "TellyBeamIcon", withExtension: "icns"), let i = NSImage(contentsOf: u) { NSApp.applicationIconImage = i }
+        if let u = Bundle.main.url(forResource: "BeltoileIcon", withExtension: "icns"), let i = NSImage(contentsOf: u) { NSApp.applicationIconImage = i }
         window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
-        window.title = "TellyBeam"
+        window.title = "Beltoile"
         window.isReleasedWhenClosed = false
         let host = NSHostingController(rootView: ContentView(m: model, up: updater))
         host.sizingOptions = [.preferredContentSize]     // grow and shrink with the content
@@ -738,7 +738,7 @@ private struct ModeCard: View {
         item.menu = menu
         model.$viewer.combineLatest(model.$state, model.$newVersion).receive(on: RunLoop.main).sink { [weak self] viewer, state, new in
             MainActor.assumeIsolated {
-                let text = (state == .idle ? "TellyBeam, not casting" : viewer.isEmpty ? "TellyBeam, waiting for the TV" : "TellyBeam, on the TV") + (new.isEmpty ? "" : ". Version \(new) is available")
+                let text = (state == .idle ? "Beltoile, not casting" : viewer.isEmpty ? "Beltoile, waiting for the TV" : "Beltoile, on the TV") + (new.isEmpty ? "" : ". Version \(new) is available")
                 self?.item.button?.image = menuBarIcon(viewer.isEmpty ? "tv" : "tv.fill", dot: !new.isEmpty, text)
                 NSApp.dockTile.badgeLabel = new.isEmpty ? nil : "1"
                 self?.item.button?.toolTip = text
@@ -782,19 +782,19 @@ private struct ModeCard: View {
             return i
         }
         let windows = menu("Window", [entry("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"), entry("Zoom", #selector(NSWindow.performZoom(_:))),
-                                      entry("Close", #selector(NSWindow.performClose(_:)), "w"), .separator(), entry("TellyBeam", #selector(showWindow(_:)), "0"),
+                                      entry("Close", #selector(NSWindow.performClose(_:)), "w"), .separator(), entry("Beltoile", #selector(showWindow(_:)), "0"),
                                       .separator(), entry("Bring All to Front", #selector(NSApplication.arrangeInFront(_:)))])
         let services = menu("Services", []); services.title = "Services"
-        let help = menu("Help", [entry("TellyBeam Help", #selector(openHelp(_:)), "?"), .separator(), entry("What's New", #selector(openReleases(_:))),
+        let help = menu("Help", [entry("Beltoile Help", #selector(openHelp(_:)), "?"), .separator(), entry("What's New", #selector(openReleases(_:))),
                                  entry("Report a Problem…", #selector(openIssues(_:))), .separator(),
                                  entry("Open Screen Recording Settings…", #selector(openPermission(_:))), entry("Show Log in Finder", #selector(showLog(_:)))])
         let bar = NSMenu()
-        for m in [menu("TellyBeam", [entry("About TellyBeam", #selector(showAbout(_:))), .separator(), own("Check for Updates…", #selector(checkUpdates(_:))), own("Check for Updates Automatically", #selector(toggleUpdates(_:))), .separator(),
+        for m in [menu("Beltoile", [entry("About Beltoile", #selector(showAbout(_:))), .separator(), own("Check for Updates…", #selector(checkUpdates(_:))), own("Check for Updates Automatically", #selector(toggleUpdates(_:))), .separator(),
                                       services, .separator(),
-                                      entry("Hide TellyBeam", #selector(NSApplication.hide(_:)), "h"),
+                                      entry("Hide Beltoile", #selector(NSApplication.hide(_:)), "h"),
                                       entry("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
                                       entry("Show All", #selector(NSApplication.unhideAllApplications(_:))), .separator(),
-                                      entry("Quit TellyBeam", #selector(NSApplication.terminate(_:)), "q")]),
+                                      entry("Quit Beltoile", #selector(NSApplication.terminate(_:)), "q")]),
                   menu("Edit", [entry("Undo", Selector(("undo:")), "z"), entry("Redo", Selector(("redo:")), "z", [.command, .shift]), .separator(),
                                 entry("Cut", #selector(NSText.cut(_:)), "x"), entry("Copy", #selector(NSText.copy(_:)), "c"),
                                 entry("Paste", #selector(NSText.paste(_:)), "v"), entry("Select All", #selector(NSText.selectAll(_:)), "a")]),
@@ -853,9 +853,9 @@ private struct ModeCard: View {
         }
         menu.addItem(.separator())
         if updater.found != nil { menu.addItem(own("", #selector(checkUpdates(_:)))) }
-        menu.addItem(own("About TellyBeam \(appVersion)", #selector(showAbout(_:))))
-        let open = menu.addItem(withTitle: "Open TellyBeam", action: #selector(showWindow(_:)), keyEquivalent: ""); open.target = self
-        menu.addItem(withTitle: "Quit TellyBeam", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        menu.addItem(own("About Beltoile \(appVersion)", #selector(showAbout(_:))))
+        let open = menu.addItem(withTitle: "Open Beltoile", action: #selector(showWindow(_:)), keyEquivalent: ""); open.target = self
+        menu.addItem(withTitle: "Quit Beltoile", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
     }
 
     func validateMenuItem(_ i: NSMenuItem) -> Bool {
@@ -864,7 +864,7 @@ private struct ModeCard: View {
         if i.action == #selector(startSecond(_:)) { i.state = model.state != .idle && model.extend ? .on : .off }
         let tag = i.representedObject as? String
         switch i.action {
-        case #selector(checkUpdates(_:)): i.title = updater.found.map { updater.step == .waiting ? "Quit and Update to TellyBeam \($0.version)…" : "Update to TellyBeam \($0.version)…" } ?? "Check for Updates…"
+        case #selector(checkUpdates(_:)): i.title = updater.found.map { updater.step == .waiting ? "Quit and Update to Beltoile \($0.version)…" : "Update to Beltoile \($0.version)…" } ?? "Check for Updates…"
         case #selector(toggleUpdates(_:)): i.state = updater.automatic ? .on : .off
         case #selector(toggleSound(_:)): i.state = model.sound ? .on : .off
         case #selector(toggleQuiet(_:)): i.state = model.quietMac ? .on : .off
@@ -898,11 +898,11 @@ private struct ModeCard: View {
     @objc func pickMode(_ s: Any?) { model.setPictureMode(tag(s)) }
     @objc func pickScreen(_ s: Any?) { if let d = CGDirectDisplayID(tag(s)) { model.display = d } }
     private func open(_ s: String) { if let u = URL(string: s) { NSWorkspace.shared.open(u) } }
-    @objc func openHelp(_ s: Any?) { open("https://tahmidxp96.github.io/tellybeam/#questions") }
-    @objc func openReleases(_ s: Any?) { open("https://github.com/tahmidxp96/tellybeam/releases/latest") }
-    @objc func openIssues(_ s: Any?) { open("https://github.com/tahmidxp96/tellybeam/issues") }
+    @objc func openHelp(_ s: Any?) { open("https://tahmidxp96.github.io/beltoile/#questions") }
+    @objc func openReleases(_ s: Any?) { open("https://github.com/tahmidxp96/beltoile/releases/latest") }
+    @objc func openIssues(_ s: Any?) { open("https://github.com/tahmidxp96/beltoile/issues") }
     @objc func openPermission(_ s: Any?) { open("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") }
-    @objc func showLog(_ s: Any?) { NSWorkspace.shared.activateFileViewerSelecting([FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/TellyBeam.log")]) }
+    @objc func showLog(_ s: Any?) { NSWorkspace.shared.activateFileViewerSelecting([FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Beltoile.log")]) }
     @objc func showAbout(_ s: Any?) { About.show() }
     @objc func startCopy(_ s: Any?) { model.extend = false; model.cast(.browser) }
     @objc func startSecond(_ s: Any?) { model.extend = true; model.cast(.browser) }
@@ -996,7 +996,7 @@ func commandLine(_ args: [String]) async -> Int32 {
 
 /// Draws the window's main states to pictures without showing anything: --snapshot FOLDER
 @MainActor func snapshots(_ folder: String) {
-    if let u = Bundle.main.url(forResource: "TellyBeamIcon", withExtension: "icns"), let i = NSImage(contentsOf: u) { NSApp.applicationIconImage = i }
+    if let u = Bundle.main.url(forResource: "BeltoileIcon", withExtension: "icns"), let i = NSImage(contentsOf: u) { NSApp.applicationIconImage = i }
     let kept = UserDefaults.standard.object(forKey: "extend"), angle = UserDefaults.standard.object(forKey: "seat")
     defer { UserDefaults.standard.set(kept, forKey: "extend"); UserDefaults.standard.set(angle, forKey: "seat") }     // pictures must not change the person's choice
     func shot(_ name: String, dark: Bool, new: String? = nil, step: Updater.Step = .none, _ set: (Model) -> Void) {
@@ -1045,7 +1045,7 @@ func commandLine(_ args: [String]) async -> Int32 {
     shot("21-another", dark: false) { $0.state = .casting("a web browser"); $0.pageURL = "http://192.168.0.118:8080"; $0.code = "4821"; $0.viewer = "TV connected. Auto. Quick mode."; $0.pane = .another }
     shot("22-many", dark: false) { m in m.devices = (0..<14).map { Device(id: "\($0)", name: "TV \($0)", print: "", added: Date(), seen: Date(timeIntervalSinceNow: -7200), ip: "") }; m.pane = .devices }
     shot("11-trusted", dark: false) { $0.pane = .devices; $0.devices = [Device(id: "1", name: "Sony BRAVIA 4K GB", print: "", added: Date(), seen: Date(timeIntervalSinceNow: -7200), ip: ""), Device(id: "2", name: "Android, tx90pro", print: "", added: Date(), seen: Date(timeIntervalSinceNow: -400000), ip: "")] }
-    shot("4-problem", dark: true) { $0.message = "A second screen needs Screen Recording permission. Turn on TellyBeam in System Settings > Privacy & Security > Screen & System Audio Recording, then reopen the app." }
+    shot("4-problem", dark: true) { $0.message = "A second screen needs Screen Recording permission. Turn on Beltoile in System Settings > Privacy & Security > Screen & System Audio Recording, then reopen the app." }
 }
 
 /// Two copies at once take two ports, and a TV stays with the first. So offer to close the one that is open already.
@@ -1055,7 +1055,7 @@ func commandLine(_ args: [String]) async -> Int32 {
     guard let other = others.first else { return }
     let theirs = other.bundleURL.flatMap { NSDictionary(contentsOf: $0.appendingPathComponent("Contents/Info.plist"))?["CFBundleShortVersionString"] as? String }
     let a = NSAlert()
-    a.messageText = "TellyBeam Is Already Open"
+    a.messageText = "Beltoile Is Already Open"
     a.informativeText = "\(other.bundleURL?.path ?? "Another copy")\(theirs.map { ", version \($0)" } ?? "").\n\nWith two copies open, your TV can stay connected to the other one. Closing it stops its casting."
     a.addButton(withTitle: "Close the Other Copy")
     a.addButton(withTitle: "Keep the Other Copy")
@@ -1074,9 +1074,12 @@ if args.contains(where: { ["--discover", "--dlna", "--miracast", "--browser"].co
 } else if args.contains("--check-update") || args.contains("--self-update") {
     Task.detached { exit(await Update.commandLine(args)) }
     dispatchMain()
+} else if args.contains("--take-new-name") {
+    print(takeNewName()?.lastPathComponent ?? "unchanged")
 } else if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
     MainActor.assumeIsolated { _ = NSApplication.shared; snapshots(args[i + 1]); print(AppDelegate().menuText()) }
 } else {
+    let known = UserDefaults.standard.object(forKey: "tookOver") != nil && !UserDefaults.standard.bool(forKey: "toldNewName")
     takeOverSettings()
     if !UserDefaults.standard.bool(forKey: "codeOnSince2.12") { UserDefaults.standard.set(true, forKey: "codeOnSince2.12"); UserDefaults.standard.set(true, forKey: "pageCode") }     // on for everybody once; it can be turned off again
     MainActor.assumeIsolated {
@@ -1084,6 +1087,14 @@ if args.contains(where: { ["--discover", "--dlna", "--miracast", "--browser"].co
         app.delegate = delegate
         app.setActivationPolicy(.regular)
         onlyCopy()
+        if let new = takeNewName() { logLine("Now at \(new.path)"); Update.reopenAfterQuit(at: new.path); exit(0) }
+        UserDefaults.standard.set(true, forKey: "toldNewName")
+        if known {
+            let a = NSAlert()
+            a.messageText = "TellyBeam is now called Beltoile"
+            a.informativeText = "Only the name is new. Your settings and the TVs you allowed are still here."
+            NSApp.activate(); a.runModal()
+        }
         withExtendedLifetime(delegate) { app.run() }
     }
 }
