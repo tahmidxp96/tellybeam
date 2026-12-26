@@ -4,8 +4,8 @@
 
 # TellyBeam
 
-**Cast your Mac's screen and sound to a TV, through the TV's own web browser.**<br>
-No Apple TV, no cable, no dongle, and nothing to install on the TV.
+**Free, open-source Mac app that casts your screen and sound to a TV, through the TV's own web browser.**<br>
+Mirror the Mac or use the TV as a wireless second monitor. No Apple TV, no cable, no dongle, and nothing to install on the TV.
 
 [![Latest release](https://img.shields.io/github/v/release/tahmidxp96/tellybeam?style=flat-square&color=1f5fe0&label=release)](https://github.com/tahmidxp96/tellybeam/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/tahmidxp96/tellybeam/total?style=flat-square&color=1f5fe0&label=downloads)](https://github.com/tahmidxp96/tellybeam/releases)
@@ -118,7 +118,14 @@ The Mac serves one web page on your own network and the TV opens it. The picture
 - **Not for fast games.** There is always some delay.
 - **The second screen uses an undocumented part of macOS,** so a macOS update could break it.
 - **Tested on few TVs so far:** a Sony Android TV and an Android TV box. If yours works, or doesn't, please [say so in an issue](https://github.com/tahmidxp96/tellybeam/issues).
-- If your TV supports AirPlay, try that first. It is built into the Mac.
+- **If your TV supports AirPlay, try that first.** It is built into the Mac.
+- **It isn't Miracast.** Macs can't send to a TV's "Screen mirroring" input. [Why, and what works instead](https://tahmidxp96.github.io/tellybeam/miracast-on-mac.html).
+
+## Guides
+
+- [How to cast a Mac to a TV without Apple TV](https://tahmidxp96.github.io/tellybeam/cast-mac-to-tv-without-apple-tv.html): five ways compared
+- [How to use a TV as a wireless second monitor for a Mac](https://tahmidxp96.github.io/tellybeam/tv-as-second-monitor-mac.html)
+- [Miracast on a Mac: why it doesn't work, and what does](https://tahmidxp96.github.io/tellybeam/miracast-on-mac.html)
 
 ## Build it yourself
 

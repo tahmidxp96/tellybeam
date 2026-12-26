@@ -1,0 +1,18 @@
+# TellyBeam
+
+> Free, open-source (MIT) Mac app that casts a Mac's screen and sound to a TV through the TV's own web browser, or uses the TV as a wireless second screen. No Apple TV, cable or dongle, and nothing to install on the TV.
+
+- Needs macOS 14 or later, and a TV, TV box or console with a web browser on the same network.
+- Used so far on a Sony Android TV and an Android TV box. Other TVs may work but have not been tried.
+- Limits: some delay, so not for fast games. The stream is not encrypted. Netflix and similar services show black. Not notarized by Apple.
+- If the TV has AirPlay, try that first. It is built into the Mac.
+- TellyBeam is not Telebeam, which is a receiver app for Android TV.
+
+## Pages
+
+- [Home, install and questions](https://tahmidxp96.github.io/tellybeam/)
+- [Ways to cast a Mac to a TV without Apple TV](https://tahmidxp96.github.io/tellybeam/cast-mac-to-tv-without-apple-tv.html)
+- [Use a TV as a wireless second monitor for a Mac](https://tahmidxp96.github.io/tellybeam/tv-as-second-monitor-mac.html)
+- [Miracast on a Mac](https://tahmidxp96.github.io/tellybeam/miracast-on-mac.html)
+- [Source code](https://github.com/tahmidxp96/tellybeam)
+- [Download](https://github.com/tahmidxp96/tellybeam/releases/latest/download/TellyBeam.dmg)
